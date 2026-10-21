@@ -295,6 +295,22 @@ class AudioPlaybackService : MediaSessionService() {
                             repeatMode = saved.repeatMode
                             shuffleEnabled = saved.shuffleEnabled
 
+                            // Restore EQ & FX settings
+                            try {
+                                playerEngine.setEqualizerEnabled(saved.eqEnabled)
+                                val bands = saved.eqBandLevels.split(",").mapNotNull { it.trim().toIntOrNull() }
+                                bands.forEachIndexed { index, level ->
+                                    playerEngine.setBandLevel(index, level)
+                                }
+                                playerEngine.setBassBoost(saved.eqBassBoost)
+                                playerEngine.setVirtualizer(saved.eqVirtualizer)
+                                playerEngine.setReverbPreset(saved.eqReverbPreset)
+                                playerEngine.setSpeed(saved.playbackSpeed)
+                                AppLogger.i("AudioPlaybackService", "Restored EQ state: eqEnabled=${saved.eqEnabled}, bassBoost=${saved.eqBassBoost}")
+                            } catch (e: Exception) {
+                                AppLogger.w("AudioPlaybackService", "Failed to restore EQ settings", e)
+                            }
+
                             if (currentSong != null) {
                                 playerEngine.prepareTrack(currentSong!!, saved.currentPosition, playWhenReady = false)
                             }
@@ -502,9 +518,24 @@ class AudioPlaybackService : MediaSessionService() {
         saveCurrentPlaybackState()
     }
 
+    fun playAllNextInQueue(songs: List<Song>) {
+        if (songs.isEmpty()) return
+        val nextIdx = (currentQueueIndex + 1).coerceAtMost(queue.size)
+        queue.addAll(nextIdx, songs)
+        onQueueChanged?.invoke(queue)
+        saveCurrentPlaybackState()
+    }
+
     fun addToQueueEnd(song: Song) {
         // "Add to Queue" appends to very end
         queue.add(song)
+        onQueueChanged?.invoke(queue)
+        saveCurrentPlaybackState()
+    }
+
+    fun addAllToQueueEnd(songs: List<Song>) {
+        if (songs.isEmpty()) return
+        queue.addAll(songs)
         onQueueChanged?.invoke(queue)
         saveCurrentPlaybackState()
     }
@@ -689,22 +720,36 @@ class AudioPlaybackService : MediaSessionService() {
 
     fun saveCurrentPlaybackState() {
         val song = currentSong ?: return
+        // Defensive snapshot taken synchronously on the calling thread to prevent ConcurrentModificationException
+        val queueSnapshot = queue.toList()
+        val currentPos = playerEngine.currentPosition.value
+        val isPlayingState = playerEngine.isPlaying.value
+        val queueIdx = currentQueueIndex
+        val rMode = repeatMode
+        val sEnabled = shuffleEnabled
+        val pSpeed = playerEngine.playbackSpeed.value
+        val eqEn = playerEngine.eqEnabled.value
+        val eqBands = playerEngine.bandLevels.value.joinToString(",")
+        val eqBass = playerEngine.bassBoostLevel.value
+        val eqVirt = playerEngine.virtualizerLevel.value
+        val eqRev = playerEngine.reverbPreset.value
+
         serviceScope.launch(Dispatchers.IO) {
-            val queueIdsStr = queue.joinToString(",") { it.id.toString() }
+            val queueIdsStr = queueSnapshot.joinToString(",") { it.id.toString() }
             val state = com.example.data.model.PlaybackStateEntity(
                 currentSongId = song.id,
-                currentPosition = playerEngine.currentPosition.value,
-                isPlaying = false,
+                currentPosition = currentPos,
+                isPlaying = isPlayingState,
                 queueSongIds = queueIdsStr,
-                currentQueueIndex = currentQueueIndex,
-                repeatMode = repeatMode,
-                shuffleEnabled = shuffleEnabled,
-                playbackSpeed = playerEngine.playbackSpeed.value,
-                eqEnabled = playerEngine.eqEnabled.value,
-                eqBandLevels = playerEngine.bandLevels.value.joinToString(","),
-                eqBassBoost = playerEngine.bassBoostLevel.value,
-                eqVirtualizer = playerEngine.virtualizerLevel.value,
-                eqReverbPreset = playerEngine.reverbPreset.value
+                currentQueueIndex = queueIdx,
+                repeatMode = rMode,
+                shuffleEnabled = sEnabled,
+                playbackSpeed = pSpeed,
+                eqEnabled = eqEn,
+                eqBandLevels = eqBands,
+                eqBassBoost = eqBass,
+                eqVirtualizer = eqVirt,
+                eqReverbPreset = eqRev
             )
             repository.savePlaybackState(state)
         }

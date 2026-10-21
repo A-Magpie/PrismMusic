@@ -285,7 +285,7 @@ fun LockScreenContent(
             Column(modifier = Modifier.fillMaxWidth()) {
                 val totalDur = (if (duration > 0) duration else (currentSong?.duration ?: 0L)).coerceAtLeast(1L)
                 val currentPos = if (isSeeking) (seekProgress * totalDur).toLong() else position.coerceAtLeast(0L)
-                val progressFloat = (currentPos.toFloat() / totalDur.toFloat()).let { if (it.isNaN()) 0f else it.coerceIn(0f, 1f) }
+                val progressFloat = (currentPos.toFloat() / totalDur.toFloat()).let { if (it.isNaN() || it.isInfinite()) 0f else it.coerceIn(0f, 1f) }
 
                 val seekbarEnabled = !(isTouchLocked && appSettings.lockDisableSeekbar)
 
@@ -294,12 +294,13 @@ fun LockScreenContent(
                     onValueChange = {
                         if (seekbarEnabled) {
                             isSeeking = true
-                            seekProgress = it
+                            seekProgress = if (it.isNaN() || it.isInfinite()) 0f else it.coerceIn(0f, 1f)
                         }
                     },
                     onValueChangeFinished = {
                         if (seekbarEnabled) {
-                            val seekTarget = (seekProgress * totalDur).toLong()
+                            val validProgress = if (seekProgress.isNaN() || seekProgress.isInfinite()) 0f else seekProgress.coerceIn(0f, 1f)
+                            val seekTarget = (validProgress * totalDur).toLong().coerceIn(0L, totalDur)
                             service?.playerEngine?.seekTo(seekTarget)
                             isSeeking = false
                         }

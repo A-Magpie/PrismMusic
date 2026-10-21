@@ -134,6 +134,8 @@ class AudioPlayerEngine(
             Log.e(TAG, "Failed to register noisy receiver: ${e.message}")
         }
 
+        var consecutiveErrorCount = 0
+
         exoPlayer.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 AppLogger.v(TAG, "onIsPlayingChanged: isPlaying=$isPlaying, currentSongId=$currentSongId")
@@ -156,6 +158,7 @@ class AudioPlayerEngine(
                 AppLogger.v(TAG, "onPlaybackStateChanged: $stateName, currentSongId=$currentSongId")
 
                 if (playbackState == Player.STATE_READY) {
+                    consecutiveErrorCount = 0
                     _duration.value = exoPlayer.duration.coerceAtLeast(0L)
                     setupAudioFx(exoPlayer.audioSessionId)
                 } else if (playbackState == Player.STATE_ENDED) {
@@ -168,6 +171,18 @@ class AudioPlayerEngine(
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 AppLogger.e(TAG, "ExoPlayer error occurred: errorCode=${error.errorCode}, name=${error.errorCodeName}, message=${error.message}", error)
+                consecutiveErrorCount++
+                if (consecutiveErrorCount <= 3) {
+                    AppLogger.w(TAG, "Skipping failed track due to error (consecutiveErrorCount=$consecutiveErrorCount)")
+                    runOnMainThread {
+                        onTrackEnded?.invoke()
+                    }
+                } else {
+                    AppLogger.e(TAG, "Multiple consecutive playback failures ($consecutiveErrorCount). Pausing to prevent infinite skip loop.")
+                    runOnMainThread {
+                        pause()
+                    }
+                }
             }
 
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -264,6 +279,9 @@ class AudioPlayerEngine(
 
     fun play() {
         runOnMainThread {
+            if (exoPlayer.playbackState == Player.STATE_IDLE) {
+                exoPlayer.prepare()
+            }
             val focusGranted = requestAudioFocus()
             AppLogger.v(TAG, "play() called: focusGranted=$focusGranted, currentPos=${exoPlayer.currentPosition}ms")
             if (focusGranted) {
@@ -343,6 +361,9 @@ class AudioPlayerEngine(
                     enabled = _eqEnabled.value
                 }
                 applyBandsToHardware()
+            } else {
+                equalizer?.enabled = _eqEnabled.value
+                applyBandsToHardware()
             }
             if (bassBoost == null) {
                 bassBoost = BassBoost(0, audioSessionId).apply {
@@ -350,6 +371,11 @@ class AudioPlayerEngine(
                     if (strengthSupported) {
                         setStrength(_bassBoostLevel.value)
                     }
+                }
+            } else {
+                bassBoost?.enabled = _eqEnabled.value
+                if (bassBoost?.strengthSupported == true) {
+                    bassBoost?.setStrength(_bassBoostLevel.value)
                 }
             }
             if (virtualizer == null) {
@@ -359,12 +385,20 @@ class AudioPlayerEngine(
                         setStrength(_virtualizerLevel.value)
                     }
                 }
+            } else {
+                virtualizer?.enabled = _eqEnabled.value
+                if (virtualizer?.strengthSupported == true) {
+                    virtualizer?.setStrength(_virtualizerLevel.value)
+                }
             }
             if (presetReverb == null) {
                 presetReverb = PresetReverb(0, audioSessionId).apply {
                     enabled = _eqEnabled.value
                     preset = _reverbPreset.value
                 }
+            } else {
+                presetReverb?.enabled = _eqEnabled.value
+                presetReverb?.preset = _reverbPreset.value
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error initializing Audio FX: ${e.message}")

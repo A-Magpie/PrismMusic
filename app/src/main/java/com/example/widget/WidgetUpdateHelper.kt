@@ -26,7 +26,7 @@ import java.io.InputStream
 object WidgetUpdateHelper {
 
     @Volatile
-    private var cachedOpacity: Float = 0.88f
+    private var cachedOpacity: Float = 0.0f
 
     fun initSettings(context: Context) {
         CoroutineScope(Dispatchers.IO).launch {
@@ -187,7 +187,7 @@ object WidgetUpdateHelper {
     }
 
     fun setOpacityAndRefresh(context: Context, opacity: Float) {
-        cachedOpacity = opacity.coerceIn(0.1f, 1.0f)
+        cachedOpacity = opacity.coerceIn(0.0f, 1.0f)
         val service = com.example.playback.AudioPlaybackService.instance
         updateWidgets(
             context,

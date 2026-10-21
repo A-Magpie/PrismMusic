@@ -680,6 +680,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun restoreLastPlaybackState() {
+        val activeService = service ?: com.example.playback.AudioPlaybackService.instance
+        if (activeService != null && (activeService.queue.isNotEmpty() || activeService.currentSong != null)) {
+            com.example.util.AppLogger.i("MusicViewModel", "Active playback session detected in service (queue=${activeService.queue.size}, currentSong=${activeService.currentSong?.title}) -> skipping DB playback restoration")
+            return
+        }
+
         val (savedState, allTracks) = withContext(Dispatchers.IO) {
             val state = repository.getPlaybackStateSync()
             val tracks = repository.allSongs.firstOrNull() ?: emptyList()
@@ -714,9 +720,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             queueList.indexOfFirst { it.id == targetSong.id }.coerceAtLeast(0)
         }
 
+        val s = service ?: com.example.playback.AudioPlaybackService.instance
+        if (s != null && (s.queue.isNotEmpty() || s.currentSong != null)) {
+            // Service became active while DB query was in flight -> do not overwrite!
+            return
+        }
+
         // Prepare paused on Now Playing
-        service?.setQueue(queueList, targetIdx, playImmediately = false)
-        service?.playerEngine?.seekTo(startPos)
+        s?.setQueue(queueList, targetIdx, playImmediately = false)
+        s?.playerEngine?.seekTo(startPos)
         _currentSong.value = queueList.getOrNull(targetIdx) ?: targetSong
         _currentPosition.value = startPos
         _duration.value = (_currentSong.value ?: targetSong).duration
@@ -762,6 +774,22 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _currentPosition.value = positionMs
     }
 
+    fun seekRelative(offsetMs: Long) {
+        val s = service
+        if (s != null) {
+            val current = s.playerEngine.currentPosition.value
+            val dur = s.playerEngine.duration.value.coerceAtLeast(0L)
+            val target = (current + offsetMs).coerceIn(0L, dur)
+            s.playerEngine.seekTo(target)
+            _currentPosition.value = target
+        } else {
+            val current = _currentPosition.value
+            val dur = _duration.value.coerceAtLeast(0L)
+            val target = (current + offsetMs).coerceIn(0L, dur)
+            _currentPosition.value = target
+        }
+    }
+
     fun setSpeed(speed: Float) {
         service?.playerEngine?.setSpeed(speed)
     }
@@ -792,8 +820,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         service?.playNextInQueue(song)
     }
 
+    fun playAllNextInQueue(songs: List<Song>) {
+        service?.playAllNextInQueue(songs)
+    }
+
     fun addToQueueEnd(song: Song) {
         service?.addToQueueEnd(song)
+    }
+
+    fun addAllToQueueEnd(songs: List<Song>) {
+        service?.addAllToQueueEnd(songs)
     }
 
     fun reorderQueue(from: Int, to: Int) {
@@ -1092,22 +1128,27 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     // Equalizer settings
     fun setEqEnabled(enabled: Boolean) {
         service?.playerEngine?.setEqualizerEnabled(enabled)
+        service?.saveCurrentPlaybackState()
     }
 
     fun setBandLevel(bandIndex: Int, level: Int) {
         service?.playerEngine?.setBandLevel(bandIndex, level)
+        service?.saveCurrentPlaybackState()
     }
 
     fun setBassBoost(level: Short) {
         service?.playerEngine?.setBassBoost(level)
+        service?.saveCurrentPlaybackState()
     }
 
     fun setVirtualizer(level: Short) {
         service?.playerEngine?.setVirtualizer(level)
+        service?.saveCurrentPlaybackState()
     }
 
     fun setReverbPreset(preset: Short) {
         service?.playerEngine?.setReverbPreset(preset)
+        service?.saveCurrentPlaybackState()
     }
 
     // App Settings
@@ -1315,16 +1356,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playSelectedSongsNext(songs: List<Song>) {
         val selected = songs.filter { it.id in selectedSongIds.value }
-        selected.reversed().forEach { song ->
-            service?.playNextInQueue(song)
+        if (selected.isNotEmpty()) {
+            service?.playAllNextInQueue(selected)
         }
         clearSelection()
     }
 
     fun addSelectedSongsToQueue(songs: List<Song>) {
         val selected = songs.filter { it.id in selectedSongIds.value }
-        selected.forEach { song ->
-            service?.addToQueueEnd(song)
+        if (selected.isNotEmpty()) {
+            service?.addAllToQueueEnd(selected)
         }
         clearSelection()
     }
@@ -1425,7 +1466,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (allTracks.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
-                    allTracks.reversed().forEach { playNextInQueue(it) }
+                    playAllNextInQueue(allTracks)
                 }
             }
         }
@@ -1442,7 +1483,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (allTracks.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
-                    allTracks.forEach { addToQueueEnd(it) }
+                    addAllToQueueEnd(allTracks)
                 }
             }
         }
@@ -1507,13 +1548,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun playSelectedFoldersNext(paths: Set<String>, allSongs: List<Song>) {
         val matchingSongs = allSongs.filter { s -> paths.any { p -> s.folderPath == p || s.folderPath.startsWith("$p/") } }
-        matchingSongs.reversed().forEach { playNextInQueue(it) }
+        if (matchingSongs.isNotEmpty()) {
+            playAllNextInQueue(matchingSongs)
+        }
         clearFolderSelection()
     }
 
     fun addSelectedFoldersToQueue(paths: Set<String>, allSongs: List<Song>) {
         val matchingSongs = allSongs.filter { s -> paths.any { p -> s.folderPath == p || s.folderPath.startsWith("$p/") } }
-        matchingSongs.forEach { addToQueueEnd(it) }
+        if (matchingSongs.isNotEmpty()) {
+            addAllToQueueEnd(matchingSongs)
+        }
         clearFolderSelection()
     }
 

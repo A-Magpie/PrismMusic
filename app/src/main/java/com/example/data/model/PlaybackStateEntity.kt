@@ -31,8 +31,8 @@ data class AppSettingsEntity(
     val lockDisablePrevNext: Boolean = true,
     val lockDisablePlayPause: Boolean = false,
     val lyricsFontSize: String = "MEDIUM", // "SMALL", "MEDIUM", "LARGE"
-    val widgetTransparent: Boolean = false,
-    val widgetOpacity: Float = 0.85f,
+    val widgetTransparent: Boolean = true,
+    val widgetOpacity: Float = 0.0f,
     val customScanFolder: String? = null,
     val selectedFolders: String = "",
     val excludedFolders: String = "",

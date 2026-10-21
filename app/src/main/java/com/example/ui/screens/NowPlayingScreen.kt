@@ -110,6 +110,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import com.example.ui.components.SquareCoverArt
 import com.example.ui.components.SolidCircleThumb
@@ -586,16 +588,17 @@ fun NowPlayingScreen(
             Column(modifier = Modifier.fillMaxWidth()) {
                 val totalDur = (if (duration > 0) duration else (currentSong?.duration ?: 0L)).coerceAtLeast(1L)
                 val currentPos = if (isSeeking) (seekProgress * totalDur).toLong() else position.coerceAtLeast(0L)
-                val progressFloat = (currentPos.toFloat() / totalDur.toFloat()).let { if (it.isNaN()) 0f else it.coerceIn(0f, 1f) }
+                val progressFloat = (currentPos.toFloat() / totalDur.toFloat()).let { if (it.isNaN() || it.isInfinite()) 0f else it.coerceIn(0f, 1f) }
 
                 Slider(
                     value = progressFloat,
                     onValueChange = {
                         isSeeking = true
-                        seekProgress = it
+                        seekProgress = if (it.isNaN() || it.isInfinite()) 0f else it.coerceIn(0f, 1f)
                     },
                     onValueChangeFinished = {
-                        val seekTarget = (seekProgress * totalDur).toLong()
+                        val validProgress = if (seekProgress.isNaN() || seekProgress.isInfinite()) 0f else seekProgress.coerceIn(0f, 1f)
+                        val seekTarget = (validProgress * totalDur).toLong().coerceIn(0L, totalDur)
                         viewModel.seekTo(seekTarget)
                         isSeeking = false
                     },
@@ -672,12 +675,36 @@ fun NowPlayingScreen(
                     )
                 }
 
-                // Prev Button
-                IconButton(
-                    onClick = { viewModel.playPrevious() },
+                // Prev Button (Tap: previous track, Hold: fast rewind -3s every 200ms)
+                Box(
                     modifier = Modifier
                         .size(48.dp)
+                        .clip(CircleShape)
                         .testTag("btn_prev")
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    var isLongPress = false
+                                    val holdJob = coroutineScope.launch {
+                                        delay(350)
+                                        isLongPress = true
+                                        while (isActive) {
+                                            viewModel.seekRelative(-3000L)
+                                            delay(200)
+                                        }
+                                    }
+                                    try {
+                                        val released = tryAwaitRelease()
+                                        if (released && !isLongPress) {
+                                            viewModel.playPrevious()
+                                        }
+                                    } finally {
+                                        holdJob.cancel()
+                                    }
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.SkipPrevious,
@@ -709,12 +736,36 @@ fun NowPlayingScreen(
                     )
                 }
 
-                // Next Button
-                IconButton(
-                    onClick = { viewModel.playNext() },
+                // Next Button (Tap: next track, Hold: fast forward +3s every 200ms)
+                Box(
                     modifier = Modifier
                         .size(48.dp)
+                        .clip(CircleShape)
                         .testTag("btn_next")
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onPress = {
+                                    var isLongPress = false
+                                    val holdJob = coroutineScope.launch {
+                                        delay(350)
+                                        isLongPress = true
+                                        while (isActive) {
+                                            viewModel.seekRelative(3000L)
+                                            delay(200)
+                                        }
+                                    }
+                                    try {
+                                        val released = tryAwaitRelease()
+                                        if (released && !isLongPress) {
+                                            viewModel.playNext()
+                                        }
+                                    } finally {
+                                        holdJob.cancel()
+                                    }
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.SkipNext,
