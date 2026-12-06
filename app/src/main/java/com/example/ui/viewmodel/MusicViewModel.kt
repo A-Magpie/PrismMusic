@@ -4,16 +4,21 @@ import android.Manifest
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.RecoverableSecurityException
 import android.content.ComponentName
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
+import android.provider.MediaStore
 import androidx.compose.ui.graphics.Color
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -288,6 +293,49 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _reverbPreset = MutableStateFlow<Short>(0)
     val reverbPreset: StateFlow<Short> = _reverbPreset.asStateFlow()
 
+    // Smart Volume (Independent Output dB Limiter)
+    private val _smartVolumeEnabled = MutableStateFlow(false)
+    val smartVolumeEnabled: StateFlow<Boolean> = _smartVolumeEnabled.asStateFlow()
+
+    private val _smartVolumeCeilingDb = MutableStateFlow(-6.0f)
+    val smartVolumeCeilingDb: StateFlow<Float> = _smartVolumeCeilingDb.asStateFlow()
+
+    // Pending Android 10+/11+ MediaStore Delete Request
+    data class PendingDeleteBatch(
+        val songs: List<Song>,
+        val intentSender: IntentSender
+    )
+    val pendingDeleteRequest = MutableStateFlow<PendingDeleteBatch?>(null)
+
+    // Persistent Custom Order storage for all tabs/lists
+    private val customOrderPrefs by lazy {
+        application.getSharedPreferences("prism_custom_orders", Context.MODE_PRIVATE)
+    }
+    private val _customOrders = MutableStateFlow<Map<String, List<String>>>(
+        application.getSharedPreferences("prism_custom_orders", Context.MODE_PRIVATE)
+            .all
+            .mapNotNull { (k, v) ->
+                (v as? String)?.takeIf { it.isNotBlank() }?.let { k to it.split("\n").filter { s -> s.isNotBlank() } }
+            }
+            .toMap()
+    )
+    val customOrders: StateFlow<Map<String, List<String>>> = _customOrders.asStateFlow()
+
+    fun saveCustomOrder(listKey: String, orderedKeys: List<String>) {
+        val updated = _customOrders.value.toMutableMap()
+        updated[listKey] = orderedKeys
+        _customOrders.value = updated
+        customOrderPrefs.edit().putString(listKey, orderedKeys.joinToString("\n")).apply()
+        com.example.util.AppLogger.i("MusicViewModel", "Saved custom order for '$listKey' (${orderedKeys.size} items)")
+    }
+
+    fun <T> applyCustomOrder(listKey: String, items: List<T>, keySelector: (T) -> String): List<T> {
+        val order = _customOrders.value[listKey] ?: return items
+        if (order.isEmpty()) return items
+        val rankMap = order.withIndex().associate { (idx, key) -> key to idx }
+        return items.sortedWith(compareBy { rankMap[keySelector(it)] ?: Int.MAX_VALUE })
+    }
+
     // Database flows
     val allSongs: StateFlow<List<Song>> = repository.allSongs
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -491,16 +539,25 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // Sorted and filtered songs
-    val sortedSongs: StateFlow<List<Song>> = combine(allSongs, sortBy, sortDirection) { songs, sort, dir ->
-        val sorted = when (sort) {
-            SortBy.TITLE -> songs.sortedBy { it.title.lowercase() }
-            SortBy.DATE_MODIFIED -> songs.sortedBy { it.dateModified }
-            SortBy.DATE_ADDED -> songs.sortedBy { it.dateAdded }
-            SortBy.DURATION -> songs.sortedBy { it.duration }
-            SortBy.PLAY_COUNT -> songs.sortedBy { it.playCount }
-            SortBy.CUSTOM -> songs
+    val sortedSongs: StateFlow<List<Song>> = combine(allSongs, sortBy, sortDirection, customOrders) { songs, sort, dir, orders ->
+        if (sort == SortBy.CUSTOM) {
+            val order = orders["songs"]
+            if (order.isNullOrEmpty()) songs
+            else {
+                val rankMap = order.withIndex().associate { (idx, key) -> key to idx }
+                songs.sortedWith(compareBy { rankMap[it.id.toString()] ?: Int.MAX_VALUE })
+            }
+        } else {
+            val sorted = when (sort) {
+                SortBy.TITLE -> songs.sortedBy { it.title.lowercase() }
+                SortBy.DATE_MODIFIED -> songs.sortedBy { it.dateModified }
+                SortBy.DATE_ADDED -> songs.sortedBy { it.dateAdded }
+                SortBy.DURATION -> songs.sortedBy { it.duration }
+                SortBy.PLAY_COUNT -> songs.sortedBy { it.playCount }
+                SortBy.CUSTOM -> songs
+            }
+            if (dir == SortDirection.DESCENDING) sorted.reversed() else sorted
         }
-        if (dir == SortDirection.DESCENDING) sorted.reversed() else sorted
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     // Search results flow
@@ -661,20 +718,36 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             s.playerEngine.reverbPreset.collect { _reverbPreset.value = it }
         }
+        viewModelScope.launch {
+            s.playerEngine.smartVolumeEnabled.collect { _smartVolumeEnabled.value = it }
+        }
+        viewModelScope.launch {
+            s.playerEngine.smartVolumeCeilingDb.collect { _smartVolumeCeilingDb.value = it }
+        }
+        viewModelScope.launch {
+            s.shuffleEnabledFlow.collect { _shuffleEnabled.value = it }
+        }
+        viewModelScope.launch {
+            s.repeatModeFlow.collect { _repeatMode.value = it }
+        }
 
         _repeatMode.value = s.repeatMode
         _shuffleEnabled.value = s.shuffleEnabled
         if (s.currentSong != null) {
             _currentSong.value = s.currentSong
-        } else if (_currentSong.value != null && s.queue.isEmpty()) {
-            s.setQueue(_queue.value, _currentQueueIndex.value, playImmediately = false)
-            s.playerEngine.seekTo(_currentPosition.value)
+        } else if (_currentSong.value != null && s.queue.isEmpty() && _queue.value.isNotEmpty()) {
+            s.restoreQueueState(
+                restoredQueue = _queue.value,
+                restoredOriginalQueue = _queue.value,
+                targetIndex = _currentQueueIndex.value,
+                startPosition = _currentPosition.value,
+                savedShuffle = _shuffleEnabled.value,
+                savedRepeat = _repeatMode.value
+            )
         }
 
         if (s.queue.isNotEmpty()) {
             _queue.value = s.queue.toList()
-        } else if (_queue.value.isNotEmpty()) {
-            s.setQueue(_queue.value, _currentQueueIndex.value, playImmediately = false)
         }
         _currentQueueIndex.value = s.currentQueueIndex
     }
@@ -682,7 +755,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun restoreLastPlaybackState() {
         val activeService = service ?: com.example.playback.AudioPlaybackService.instance
         if (activeService != null && (activeService.queue.isNotEmpty() || activeService.currentSong != null)) {
-            com.example.util.AppLogger.i("MusicViewModel", "Active playback session detected in service (queue=${activeService.queue.size}, currentSong=${activeService.currentSong?.title}) -> skipping DB playback restoration")
+            com.example.util.AppLogger.i("MusicViewModel", "Active playback session detected in service (queue=${activeService.queue.size}, currentSong=${activeService.currentSong?.title}, shuffle=${activeService.shuffleEnabled}) -> syncing UI from service without DB overwrite")
+            _currentSong.value = activeService.currentSong
+            _queue.value = activeService.queue.toList()
+            _currentQueueIndex.value = activeService.currentQueueIndex
+            _shuffleEnabled.value = activeService.shuffleEnabled
+            _repeatMode.value = activeService.repeatMode
             return
         }
 
@@ -713,39 +791,72 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val originalQueueList = withContext(Dispatchers.IO) {
+            if (!savedState?.originalQueueSongIds.isNullOrBlank()) {
+                val ids = savedState.originalQueueSongIds.split(",").mapNotNull { it.trim().toLongOrNull() }
+                val fetchedMap = repository.getSongsByIds(ids).associateBy { it.id }
+                val ordered = ids.mapNotNull { fetchedMap[it] }
+                if (ordered.isNotEmpty()) ordered else queueList
+            } else {
+                queueList
+            }
+        }
+
         val startPos = savedState?.currentPosition ?: 0L
-        val targetIdx = if (savedState != null && savedState.currentQueueIndex in queueList.indices) {
+        val targetIdx = if (savedState != null && savedState.currentQueueIndex in queueList.indices &&
+            queueList[savedState.currentQueueIndex].id == targetSong.id) {
             savedState.currentQueueIndex
         } else {
             queueList.indexOfFirst { it.id == targetSong.id }.coerceAtLeast(0)
         }
 
+        val savedShuffle = savedState?.shuffleEnabled ?: false
+        val savedRepeat = savedState?.repeatMode ?: 0
+
         val s = service ?: com.example.playback.AudioPlaybackService.instance
         if (s != null && (s.queue.isNotEmpty() || s.currentSong != null)) {
-            // Service became active while DB query was in flight -> do not overwrite!
+            // Service became active while DB query was in flight -> sync UI from service, do not overwrite!
+            _currentSong.value = s.currentSong
+            _queue.value = s.queue.toList()
+            _currentQueueIndex.value = s.currentQueueIndex
+            _shuffleEnabled.value = s.shuffleEnabled
+            _repeatMode.value = s.repeatMode
             return
         }
 
-        // Prepare paused on Now Playing
-        s?.setQueue(queueList, targetIdx, playImmediately = false)
-        s?.playerEngine?.seekTo(startPos)
+        // Restore EQ & Smart Volume settings if saved
+        if (savedState != null) {
+            s?.playerEngine?.setEqualizerEnabled(savedState.eqEnabled)
+            val bands = savedState.eqBandLevels.split(",").mapNotNull { it.trim().toIntOrNull() }
+            bands.forEachIndexed { index, level ->
+                s?.playerEngine?.setBandLevel(index, level)
+            }
+            s?.playerEngine?.setBassBoost(savedState.eqBassBoost)
+            s?.playerEngine?.setVirtualizer(savedState.eqVirtualizer)
+            s?.playerEngine?.setReverbPreset(savedState.eqReverbPreset)
+            s?.playerEngine?.setSpeed(savedState.playbackSpeed)
+            s?.playerEngine?.setSmartVolumeEnabled(savedState.smartVolumeEnabled)
+            s?.playerEngine?.setSmartVolumeCeilingDb(savedState.smartVolumeCeilingDb)
+            _smartVolumeEnabled.value = savedState.smartVolumeEnabled
+            _smartVolumeCeilingDb.value = savedState.smartVolumeCeilingDb
+        }
+
+        // Restore exact queue & shuffle state verbatim without reshuffling
+        s?.restoreQueueState(
+            restoredQueue = queueList,
+            restoredOriginalQueue = originalQueueList,
+            targetIndex = targetIdx,
+            startPosition = startPos,
+            savedShuffle = savedShuffle,
+            savedRepeat = savedRepeat
+        )
         _currentSong.value = queueList.getOrNull(targetIdx) ?: targetSong
         _currentPosition.value = startPos
         _duration.value = (_currentSong.value ?: targetSong).duration
         _queue.value = queueList
-
-        // Restore EQ settings if saved
-        if (savedState != null) {
-            service?.playerEngine?.setEqualizerEnabled(savedState.eqEnabled)
-            val bands = savedState.eqBandLevels.split(",").mapNotNull { it.trim().toIntOrNull() }
-            bands.forEachIndexed { index, level ->
-                service?.playerEngine?.setBandLevel(index, level)
-            }
-            service?.playerEngine?.setBassBoost(savedState.eqBassBoost)
-            service?.playerEngine?.setVirtualizer(savedState.eqVirtualizer)
-            service?.playerEngine?.setReverbPreset(savedState.eqReverbPreset)
-            service?.playerEngine?.setSpeed(savedState.playbackSpeed)
-        }
+        _currentQueueIndex.value = targetIdx
+        _shuffleEnabled.value = savedShuffle
+        _repeatMode.value = savedRepeat
     }
 
     // Playback actions
@@ -840,20 +951,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _queue.value = current
         }
         service?.reorderQueue(from, to)
-        viewModelScope.launch(Dispatchers.IO) {
-            val qIds = _queue.value.joinToString(",") { it.id.toString() }
-            val curId = _currentSong.value?.id ?: -1L
-            repository.savePlaybackState(
-                PlaybackStateEntity(
-                    currentSongId = curId,
-                    currentPosition = _currentPosition.value,
-                    queueSongIds = qIds,
-                    repeatMode = _repeatMode.value,
-                    shuffleEnabled = _shuffleEnabled.value,
-                    playbackSpeed = _playbackSpeed.value
-                )
-            )
-        }
     }
 
     fun removeFromQueue(index: Int) {
@@ -881,16 +978,131 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun deleteSong(song: Song) {
+        deleteSongsFromStorage(listOf(song))
+    }
+
+    fun deleteSongsFromStorage(songs: List<Song>) {
+        if (songs.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
-            com.example.util.AppLogger.i("MusicViewModel", "deleteSong requested for: '${song.title}' (${song.path})")
-            if (_currentSong.value?.id == song.id) {
-                playNext()
+            val app = getApplication<Application>()
+            val resolver = app.contentResolver
+            com.example.util.AppLogger.i("MusicViewModel", "deleteSongsFromStorage requested for ${songs.size} song(s)")
+
+            val uris = songs.map { song ->
+                if (song.uri.startsWith("content://")) {
+                    Uri.parse(song.uri)
+                } else {
+                    ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id)
+                }
             }
-            service?.removeFromQueue(song.id)
-            val physicalDeleted = repository.deleteSong(song.id)
-            _queue.value = service?.queue?.toList() ?: _queue.value.filter { it.id != song.id }
-            com.example.util.AppLogger.i("MusicViewModel", "deleteSong completed for '${song.title}': physicalFileDeleted=$physicalDeleted")
+
+            // Android 11+ (API 30+): Use MediaStore.createDeleteRequest for genuine physical deletion
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (Environment.isExternalStorageManager()) {
+                    // Has All Files Access: delete directly
+                    val deletedIds = mutableListOf<Long>()
+                    songs.forEach { song ->
+                        if (repository.deleteSong(song.id)) {
+                            deletedIds.add(song.id)
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        service?.removeSongsFromQueue(deletedIds.toSet())
+                        _queue.value = service?.queue?.toList() ?: _queue.value.filter { it.id !in deletedIds }
+                    }
+                    return@launch
+                }
+                try {
+                    val pendingIntent = MediaStore.createDeleteRequest(resolver, uris)
+                    pendingDeleteRequest.value = PendingDeleteBatch(songs, pendingIntent.intentSender)
+                    com.example.util.AppLogger.i("MusicViewModel", "Emitted MediaStore.createDeleteRequest for ${songs.size} song(s)")
+                    return@launch
+                } catch (e: Exception) {
+                    com.example.util.AppLogger.w("MusicViewModel", "MediaStore.createDeleteRequest failed, trying direct delete", e)
+                }
+            }
+
+            // Android 10 (API 29): Try contentResolver.delete; if RecoverableSecurityException, prompt user
+            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                val deletedIds = mutableListOf<Long>()
+                for (song in songs) {
+                    val uri = if (song.uri.startsWith("content://")) Uri.parse(song.uri)
+                    else ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id)
+                    try {
+                        val rows = resolver.delete(uri, null, null)
+                        if (rows > 0 || !java.io.File(song.path).exists()) {
+                            deletedIds.add(song.id)
+                        }
+                    } catch (secEx: RecoverableSecurityException) {
+                        pendingDeleteRequest.value = PendingDeleteBatch(
+                            listOf(song),
+                            secEx.userAction.actionIntent.intentSender
+                        )
+                        com.example.util.AppLogger.i("MusicViewModel", "Emitted Q RecoverableSecurityException delete prompt for '${song.title}'")
+                        break
+                    } catch (e: Exception) {
+                        com.example.util.AppLogger.w("MusicViewModel", "Q delete failed for '${song.title}'", e)
+                    }
+                }
+                if (deletedIds.isNotEmpty()) {
+                    repository.removeSongsFromDbAndPlaylists(deletedIds)
+                    withContext(Dispatchers.Main) {
+                        service?.removeSongsFromQueue(deletedIds.toSet())
+                        _queue.value = service?.queue?.toList() ?: _queue.value.filter { it.id !in deletedIds }
+                    }
+                }
+                return@launch
+            }
+
+            // Android 9 and below: Direct file + MediaStore deletion
+            val deletedIds = mutableListOf<Long>()
+            songs.forEach { song ->
+                if (repository.deleteSong(song.id)) {
+                    deletedIds.add(song.id)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                service?.removeSongsFromQueue(deletedIds.toSet())
+                _queue.value = service?.queue?.toList() ?: _queue.value.filter { it.id !in deletedIds }
+            }
         }
+    }
+
+    fun onDeleteConfirmed(songs: List<Song>) {
+        pendingDeleteRequest.value = null
+        if (songs.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            // On Android 10, after user approves RecoverableSecurityException, perform the actual delete
+            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+                songs.forEach { song ->
+                    try {
+                        val uri = if (song.uri.startsWith("content://")) Uri.parse(song.uri)
+                        else ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, song.id)
+                        app.contentResolver.delete(uri, null, null)
+                    } catch (_: Exception) {}
+                }
+            }
+            // Also remove any leftover physical files if still present
+            songs.forEach { song ->
+                try {
+                    val f = java.io.File(song.path)
+                    if (f.exists()) f.delete()
+                } catch (_: Exception) {}
+            }
+            val ids = songs.map { it.id }
+            repository.removeSongsFromDbAndPlaylists(ids)
+            withContext(Dispatchers.Main) {
+                service?.removeSongsFromQueue(ids.toSet())
+                _queue.value = service?.queue?.toList() ?: _queue.value.filter { it.id !in ids }
+            }
+            com.example.util.AppLogger.i("MusicViewModel", "onDeleteConfirmed: permanently deleted ${songs.size} song(s) from storage, playlists, DB & queue")
+        }
+    }
+
+    fun onDeleteCancelled() {
+        pendingDeleteRequest.value = null
+        com.example.util.AppLogger.i("MusicViewModel", "User cancelled storage delete confirmation")
     }
 
     // Scan
@@ -1151,11 +1363,31 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         service?.saveCurrentPlaybackState()
     }
 
+    // Smart Volume (Independent Output dB Limiter)
+    fun setSmartVolumeEnabled(enabled: Boolean) {
+        _smartVolumeEnabled.value = enabled
+        service?.playerEngine?.setSmartVolumeEnabled(enabled)
+        service?.saveCurrentPlaybackState()
+    }
+
+    fun setSmartVolumeCeilingDb(ceilingDb: Float) {
+        val clamped = ceilingDb.coerceIn(-15.0f, 0.0f)
+        _smartVolumeCeilingDb.value = clamped
+        service?.playerEngine?.setSmartVolumeCeilingDb(clamped)
+        service?.saveCurrentPlaybackState()
+    }
+
     // App Settings
     fun updateSettings(settings: AppSettingsEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             repository.saveSettings(settings)
             WidgetUpdateHelper.setOpacityAndRefresh(getApplication(), settings.widgetOpacity)
+            service?.updateHeadsetActions(
+                settings.headsetClick1Action,
+                settings.headsetClick2Action,
+                settings.headsetClick3Action,
+                settings.headsetClick4Action
+            )
         }
     }
 
@@ -1383,15 +1615,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteSelectedSongs(context: Context? = null, songs: List<Song>) {
         val selected = songs.filter { it.id in selectedSongIds.value }
-        viewModelScope.launch(Dispatchers.IO) {
-            selected.forEach { song ->
-                try {
-                    deleteSong(song)
-                } catch (e: Exception) {
-                    com.example.util.AppLogger.w("MusicViewModel", "Failed to delete song ${song.title}", e)
-                }
-            }
-            com.example.util.AppLogger.i("MusicViewModel", "Deleted ${selected.size} selected songs")
+        if (selected.isNotEmpty()) {
+            deleteSongsFromStorage(selected)
         }
         clearSelection()
     }
@@ -1501,6 +1726,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun savePlaylistSongOrder(playlistId: Long, orderedSongs: List<Song>) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.reorderPlaylistSongs(playlistId, orderedSongs.map { it.id })
+            com.example.util.AppLogger.i("MusicViewModel", "Saved custom song order for playlist $playlistId (${orderedSongs.size} songs)")
+        }
+    }
+
     fun getPlaylistPreviewCovers(playlistId: Long): kotlinx.coroutines.flow.Flow<List<String>> {
         return repository.getSongsForPlaylist(playlistId).map { songs ->
             songs.mapNotNull { it.albumArtUri }.filter { it.isNotBlank() }.distinct().take(4)
@@ -1564,7 +1796,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun deleteSelectedFolders(context: Context, paths: Set<String>, allSongs: List<Song>) {
         val matchingSongs = allSongs.filter { s -> paths.any { p -> s.folderPath == p || s.folderPath.startsWith("$p/") } }
-        deleteSelectedSongs(context, matchingSongs)
+        if (matchingSongs.isNotEmpty()) {
+            deleteSongsFromStorage(matchingSongs)
+        }
         clearFolderSelection()
     }
 

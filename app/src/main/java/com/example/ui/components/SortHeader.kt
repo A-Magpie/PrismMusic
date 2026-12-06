@@ -13,8 +13,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Sort
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.ViewAgenda
 import androidx.compose.material.icons.filled.ViewHeadline
 import androidx.compose.material3.DropdownMenu
@@ -55,7 +57,9 @@ fun SortHeader(
     modifier: Modifier = Modifier,
     layoutMode: ViewLayoutMode? = null,
     onLayoutModeChanged: ((ViewLayoutMode) -> Unit)? = null,
-    accentColor: Color = AccentGray
+    accentColor: Color = AccentGray,
+    isEditingOrder: Boolean = false,
+    onToggleEditOrder: (() -> Unit)? = null
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -77,6 +81,38 @@ fun SortHeader(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            // Custom Order Edit/Save toggle button: ONLY visible when sortBy == SortBy.CUSTOM
+            if (sortBy == SortBy.CUSTOM && onToggleEditOrder != null) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .then(
+                            if (isEditingOrder) {
+                                Modifier.background(accentColor)
+                            } else {
+                                Modifier.glassmorphic(shape = RoundedCornerShape(10.dp), backgroundColor = DarkCardGlass)
+                            }
+                        )
+                        .clickable { onToggleEditOrder() }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isEditingOrder) Icons.Default.Check else Icons.Default.SwapVert,
+                        contentDescription = if (isEditingOrder) "Save Order" else "Edit Order",
+                        tint = if (isEditingOrder) Color.Black else accentColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (isEditingOrder) "Save" else "Edit",
+                        color = if (isEditingOrder) Color.Black else TextWhite,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
             Box {
                 Row(
                     modifier = Modifier

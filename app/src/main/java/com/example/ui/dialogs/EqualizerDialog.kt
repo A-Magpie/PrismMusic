@@ -64,6 +64,8 @@ fun EqualizerDialog(
     val bassBoost by viewModel.bassBoost.collectAsState()
     val virtualizer by viewModel.virtualizer.collectAsState()
     val reverbPreset by viewModel.reverbPreset.collectAsState()
+    val smartVolumeEnabled by viewModel.smartVolumeEnabled.collectAsState()
+    val smartVolumeCeilingDb by viewModel.smartVolumeCeilingDb.collectAsState()
 
     val bandFrequencies = listOf(
         "31Hz", "62Hz", "125Hz", "250Hz", "500Hz",
@@ -282,6 +284,87 @@ fun EqualizerDialog(
                             }
                         }
                     }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Independent Smart Volume (Output dB Limiter) Section
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF1C1C20), RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "SMART VOLUME",
+                                color = dynamicAccent,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 1.sp
+                            )
+                            Text(
+                                text = "Limits output dB to prevent sudden loud tracks",
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                        Switch(
+                            checked = smartVolumeEnabled,
+                            onCheckedChange = { viewModel.setSmartVolumeEnabled(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.Black,
+                                checkedTrackColor = dynamicAccent,
+                                uncheckedThumbColor = TextMuted,
+                                uncheckedTrackColor = DarkSurfaceElevated
+                            )
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "Output dB Ceiling",
+                            color = if (smartVolumeEnabled) TextWhite else TextMuted,
+                            fontSize = 12.sp
+                        )
+                        Text(
+                            text = "${smartVolumeCeilingDb.toInt()} dB",
+                            color = if (smartVolumeEnabled) dynamicAccent else TextMuted,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Slider(
+                        value = smartVolumeCeilingDb,
+                        onValueChange = { viewModel.setSmartVolumeCeilingDb(it) },
+                        valueRange = -15f..0f,
+                        enabled = smartVolumeEnabled,
+                        track = { sliderState ->
+                            SleekSliderTrack(
+                                sliderState = sliderState,
+                                activeTrackColor = if (smartVolumeEnabled) dynamicAccent else TextMuted,
+                                inactiveTrackColor = Color(0x33FFFFFF),
+                                trackHeight = 4.dp
+                            )
+                        },
+                        thumb = {
+                            SolidCircleThumb(
+                                color = if (smartVolumeEnabled) dynamicAccent else TextMuted,
+                                size = 16.dp
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         },

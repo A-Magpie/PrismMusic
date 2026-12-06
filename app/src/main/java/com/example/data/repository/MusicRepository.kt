@@ -59,20 +59,17 @@ class MusicRepository(private val context: Context) {
         songDao.incrementPlayCount(songId, System.currentTimeMillis())
     }
 
+    suspend fun removeSongsFromDbAndPlaylists(songIds: List<Long>) {
+        if (songIds.isEmpty()) return
+        playlistDao.removeSongsFromAllPlaylists(songIds)
+        songDao.deleteSongsByIds(songIds)
+        AppLogger.i("MusicRepository", "Removed ${songIds.size} songs from Room DB and all playlists")
+    }
+
     suspend fun deleteSong(songId: Long): Boolean {
         val song = songDao.getSongById(songId)
         var fileDeleted = false
         if (song != null) {
-            try {
-                val file = File(song.path)
-                if (file.exists()) {
-                    fileDeleted = file.delete()
-                    AppLogger.i("MusicRepository", "Direct File.delete for '${song.title}': $fileDeleted")
-                }
-            } catch (e: Exception) {
-                AppLogger.w("MusicRepository", "Direct file.delete failed for ${song.path}", e)
-            }
-
             try {
                 val uri = if (song.uri.isNotBlank()) {
                     Uri.parse(song.uri)
@@ -85,9 +82,26 @@ class MusicRepository(private val context: Context) {
             } catch (e: Exception) {
                 AppLogger.w("MusicRepository", "contentResolver.delete failed for ${song.uri}", e)
             }
+
+            try {
+                val file = File(song.path)
+                if (file.exists()) {
+                    val direct = file.delete()
+                    if (direct) fileDeleted = true
+                    AppLogger.i("MusicRepository", "Direct File.delete for '${song.title}': $direct")
+                } else if (fileDeleted) {
+                    // Already removed by MediaStore
+                }
+            } catch (e: Exception) {
+                AppLogger.w("MusicRepository", "Direct file.delete failed for ${song.path}", e)
+            }
         }
-        songDao.deleteSongById(songId)
-        return fileDeleted
+        if (fileDeleted || song == null || !File(song.path).exists()) {
+            playlistDao.removeSongFromAllPlaylists(songId)
+            songDao.deleteSongById(songId)
+            return true
+        }
+        return false
     }
 
     suspend fun updateSongTags(

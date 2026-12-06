@@ -85,6 +85,7 @@ import com.example.data.model.Playlist
 import com.example.data.model.Song
 import com.example.ui.components.SongGridItem
 import com.example.ui.components.SongItemCard
+import com.example.ui.components.ReorderableCustomOrderList
 import com.example.ui.components.SortHeader
 import com.example.ui.components.SquareCoverArt
 import com.example.ui.components.PlaylistCoverArt
@@ -161,16 +162,23 @@ fun PlaylistsTab(
         }
     }
 
-    val sortedPlaylists = remember(playlists, sortBy, sortDirection) {
-        val sorted = when (sortBy) {
-            SortBy.TITLE -> playlists.sortedBy { it.name.lowercase() }
-            SortBy.DATE_MODIFIED -> playlists.sortedBy { it.createdAt }
-            SortBy.DATE_ADDED -> playlists.sortedBy { it.createdAt }
-            SortBy.DURATION -> playlists.sortedBy { it.id }
-            SortBy.PLAY_COUNT -> playlists.sortedBy { it.name }
-            SortBy.CUSTOM -> playlists
+    val customOrders by viewModel.customOrders.collectAsState()
+    var isEditingPlaylistsOrder by remember { mutableStateOf(false) }
+
+    val sortedPlaylists = remember(playlists, sortBy, sortDirection, customOrders) {
+        if (sortBy == SortBy.CUSTOM) {
+            viewModel.applyCustomOrder("playlists", playlists) { it.id.toString() }
+        } else {
+            val sorted = when (sortBy) {
+                SortBy.TITLE -> playlists.sortedBy { it.name.lowercase() }
+                SortBy.DATE_MODIFIED -> playlists.sortedBy { it.createdAt }
+                SortBy.DATE_ADDED -> playlists.sortedBy { it.createdAt }
+                SortBy.DURATION -> playlists.sortedBy { it.id }
+                SortBy.PLAY_COUNT -> playlists.sortedBy { it.name }
+                SortBy.CUSTOM -> playlists
+            }
+            if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
         }
-        if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
     }
 
     val detailListState = rememberLazyListState()
@@ -273,41 +281,24 @@ fun PlaylistsTab(
                     }
                 }
 
-                if (isReorderMode) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp)
-                            .glassmorphic(shape = RoundedCornerShape(10.dp), backgroundColor = dynamicAccent.copy(alpha = 0.15f))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Reorder Mode: Tap arrows to displace tracks",
-                            color = dynamicAccent,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        TextButton(onClick = { isReorderMode = false }) {
-                            Text("Done", color = dynamicAccent, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-                    }
-                } else {
-                    SortHeader(
-                        itemCount = songsInPlaylist.size,
-                        sortBy = sortBy,
-                        sortDirection = sortDirection,
-                        onSortByChanged = { viewModel.setTabSort("playlists", newSortBy = it) },
-                        onToggleDirection = {
-                            val newDir = if (sortDirection == SortDirection.ASCENDING) SortDirection.DESCENDING else SortDirection.ASCENDING
-                            viewModel.setTabSort("playlists", newSortDir = newDir)
-                        },
-                        layoutMode = layoutMode,
-                        onLayoutModeChanged = { viewModel.setLayoutMode("playlists", it) },
-                        accentColor = dynamicAccent
-                    )
-                }
+                SortHeader(
+                    itemCount = songsInPlaylist.size,
+                    sortBy = sortBy,
+                    sortDirection = sortDirection,
+                    onSortByChanged = {
+                        if (it != SortBy.CUSTOM) isReorderMode = false
+                        viewModel.setTabSort("playlists", newSortBy = it)
+                    },
+                    onToggleDirection = {
+                        val newDir = if (sortDirection == SortDirection.ASCENDING) SortDirection.DESCENDING else SortDirection.ASCENDING
+                        viewModel.setTabSort("playlists", newSortDir = newDir)
+                    },
+                    layoutMode = layoutMode,
+                    onLayoutModeChanged = { viewModel.setLayoutMode("playlists", it) },
+                    accentColor = dynamicAccent,
+                    isEditingOrder = isReorderMode,
+                    onToggleEditOrder = { isReorderMode = !isReorderMode }
+                )
 
                 if (songsInPlaylist.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -315,31 +306,29 @@ fun PlaylistsTab(
                     }
                 } else {
                 Box(modifier = Modifier.fillMaxSize()) {
-                    if (isReorderMode) {
-                        LazyColumn(
-                            state = detailListState,
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                            contentPadding = PaddingValues(bottom = 80.dp)
-                        ) {
-                            itemsIndexed(songsInPlaylist, key = { _, s -> s.id }) { index, song ->
-                                PlaylistReorderItem(
-                                    song = song,
-                                    index = index,
-                                    totalCount = songsInPlaylist.size,
-                                    accentColor = dynamicAccent,
-                                    onMoveUp = {
-                                        if (index > 0) {
-                                            viewModel.reorderPlaylistSongs(playlist.id, index, index - 1, songsInPlaylist)
-                                        }
-                                    },
-                                    onMoveDown = {
-                                        if (index < songsInPlaylist.size - 1) {
-                                            viewModel.reorderPlaylistSongs(playlist.id, index, index + 1, songsInPlaylist)
-                                        }
-                                    }
-                                )
+                    if (isReorderMode && sortBy == SortBy.CUSTOM) {
+                        ReorderableCustomOrderList(
+                            items = songsInPlaylist,
+                            keySelector = { it.id.toString() },
+                            accentColor = dynamicAccent,
+                            onOrderChanged = { newList ->
+                                viewModel.savePlaylistSongOrder(playlist.id, newList)
                             }
+                        ) { song, _ ->
+                            SongItemCard(
+                                song = song,
+                                isPlaying = isPlaying,
+                                isCurrent = (currentSong?.id == song.id),
+                                onClick = {},
+                                onPlayNext = {},
+                                onAddToQueue = {},
+                                onAddToPlaylist = {},
+                                onEditTags = {},
+                                onToggleFavorite = {},
+                                onDelete = {},
+                                accentColor = dynamicAccent,
+                                isCompact = (layoutMode == ViewLayoutMode.LIST_COMPACT)
+                            )
                         }
                     } else {
                     when (layoutMode) {
@@ -534,14 +523,19 @@ fun PlaylistsTab(
                     itemCount = sortedPlaylists.size,
                     sortBy = sortBy,
                     sortDirection = sortDirection,
-                    onSortByChanged = { viewModel.setTabSort("playlists", newSortBy = it) },
+                    onSortByChanged = {
+                        if (it != SortBy.CUSTOM) isEditingPlaylistsOrder = false
+                        viewModel.setTabSort("playlists", newSortBy = it)
+                    },
                     onToggleDirection = {
                         val newDir = if (sortDirection == SortDirection.ASCENDING) SortDirection.DESCENDING else SortDirection.ASCENDING
                         viewModel.setTabSort("playlists", newSortDir = newDir)
                     },
                     layoutMode = layoutMode,
                     onLayoutModeChanged = { viewModel.setLayoutMode("playlists", it) },
-                    accentColor = dynamicAccent
+                    accentColor = dynamicAccent,
+                    isEditingOrder = isEditingPlaylistsOrder,
+                    onToggleEditOrder = { isEditingPlaylistsOrder = !isEditingPlaylistsOrder }
                 )
 
                 if (sortedPlaylists.isEmpty()) {
@@ -565,6 +559,43 @@ fun PlaylistsTab(
                                 Icon(Icons.Default.Sync, contentDescription = null, tint = Color.Black)
                                 Spacer(modifier = Modifier.size(6.dp))
                                 Text("Auto-Scan Device Playlists", color = Color.Black, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                } else if (isEditingPlaylistsOrder && sortBy == SortBy.CUSTOM) {
+                    ReorderableCustomOrderList(
+                        items = sortedPlaylists,
+                        keySelector = { it.id.toString() },
+                        accentColor = dynamicAccent,
+                        onOrderChanged = { newList ->
+                            viewModel.saveCustomOrder("playlists", newList.map { it.id.toString() })
+                        }
+                    ) { playlist, _ ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .glassmorphic(shape = RoundedCornerShape(14.dp), backgroundColor = DarkCardGlass)
+                                .padding(12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                PlaylistItemCover(
+                                    viewModel = viewModel,
+                                    playlist = playlist,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.size(48.dp)
+                                )
+                                Text(
+                                    text = playlist.name,
+                                    color = TextWhite,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
                             }
                         }
                     }

@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.Song
 import com.example.ui.components.SongGridItem
 import com.example.ui.components.SongItemCard
+import com.example.ui.components.ReorderableCustomOrderList
 import com.example.ui.components.SortHeader
 import com.example.ui.dialogs.AddToPlaylistDialog
 import com.example.ui.theme.AccentCyan
@@ -72,17 +73,23 @@ fun FavoritesTab(
     val dynamicAccent by viewModel.dynamicAccentColor.collectAsState()
 
     var songToAddToPlaylist by remember { mutableStateOf<Song?>(null) }
+    var isEditingOrder by remember { mutableStateOf(false) }
+    val customOrders by viewModel.customOrders.collectAsState()
 
-    val sortedFavorites = remember(favorites, sortBy, sortDirection) {
-        val sorted = when (sortBy) {
-            SortBy.TITLE -> favorites.sortedBy { it.title.lowercase() }
-            SortBy.DATE_MODIFIED -> favorites.sortedBy { it.dateModified }
-            SortBy.DATE_ADDED -> favorites.sortedBy { it.dateAdded }
-            SortBy.DURATION -> favorites.sortedBy { it.duration }
-            SortBy.PLAY_COUNT -> favorites.sortedBy { it.playCount }
-            SortBy.CUSTOM -> favorites
+    val sortedFavorites = remember(favorites, sortBy, sortDirection, customOrders) {
+        if (sortBy == SortBy.CUSTOM) {
+            viewModel.applyCustomOrder("favorites", favorites) { it.id.toString() }
+        } else {
+            val sorted = when (sortBy) {
+                SortBy.TITLE -> favorites.sortedBy { it.title.lowercase() }
+                SortBy.DATE_MODIFIED -> favorites.sortedBy { it.dateModified }
+                SortBy.DATE_ADDED -> favorites.sortedBy { it.dateAdded }
+                SortBy.DURATION -> favorites.sortedBy { it.duration }
+                SortBy.PLAY_COUNT -> favorites.sortedBy { it.playCount }
+                SortBy.CUSTOM -> favorites
+            }
+            if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
         }
-        if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
     }
 
     val listState = rememberLazyListState()
@@ -150,14 +157,19 @@ fun FavoritesTab(
                 itemCount = sortedFavorites.size,
                 sortBy = sortBy,
                 sortDirection = sortDirection,
-                onSortByChanged = { viewModel.setTabSort("favorites", newSortBy = it) },
+                onSortByChanged = {
+                    if (it != SortBy.CUSTOM) isEditingOrder = false
+                    viewModel.setTabSort("favorites", newSortBy = it)
+                },
                 onToggleDirection = {
                     val newDir = if (sortDirection == SortDirection.ASCENDING) SortDirection.DESCENDING else SortDirection.ASCENDING
                     viewModel.setTabSort("favorites", newSortDir = newDir)
                 },
                 layoutMode = layoutMode,
                 onLayoutModeChanged = { viewModel.setLayoutMode("favorites", it) },
-                accentColor = dynamicAccent
+                accentColor = dynamicAccent,
+                isEditingOrder = isEditingOrder,
+                onToggleEditOrder = { isEditingOrder = !isEditingOrder }
             )
 
             if (sortedFavorites.isEmpty()) {
@@ -167,6 +179,30 @@ fun FavoritesTab(
                         color = TextMuted,
                         fontSize = 15.sp,
                         textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                    )
+                }
+            } else if (isEditingOrder && sortBy == SortBy.CUSTOM) {
+                ReorderableCustomOrderList(
+                    items = sortedFavorites,
+                    keySelector = { it.id.toString() },
+                    accentColor = dynamicAccent,
+                    onOrderChanged = { newList ->
+                        viewModel.saveCustomOrder("favorites", newList.map { it.id.toString() })
+                    }
+                ) { song, _ ->
+                    SongItemCard(
+                        song = song,
+                        isPlaying = isPlaying,
+                        isCurrent = (currentSong?.id == song.id),
+                        onClick = {},
+                        onPlayNext = {},
+                        onAddToQueue = {},
+                        onAddToPlaylist = {},
+                        onEditTags = {},
+                        onToggleFavorite = {},
+                        onDelete = {},
+                        accentColor = dynamicAccent,
+                        isCompact = (layoutMode == ViewLayoutMode.LIST_COMPACT)
                     )
                 }
             } else {

@@ -33,6 +33,12 @@ interface PlaylistDao {
     @Query("DELETE FROM playlist_songs WHERE playlistId = :playlistId AND songId = :songId")
     suspend fun removeSongFromPlaylist(playlistId: Long, songId: Long)
 
+    @Query("DELETE FROM playlist_songs WHERE songId = :songId")
+    suspend fun removeSongFromAllPlaylists(songId: Long)
+
+    @Query("DELETE FROM playlist_songs WHERE songId IN (:songIds)")
+    suspend fun removeSongsFromAllPlaylists(songIds: List<Long>)
+
     @Query("""
         SELECT s.* FROM songs s
         INNER JOIN playlist_songs ps ON s.id = ps.songId

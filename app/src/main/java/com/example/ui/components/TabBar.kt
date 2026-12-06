@@ -1,6 +1,10 @@
 package com.example.ui.components
 
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -106,13 +110,16 @@ fun TabBar(
             val tabWidth = totalWidth / count
             val indicatorShape = RoundedCornerShape(16.dp)
 
-            // Real-time gesture-following indicator pill that glides with finger swipe
+            // Real-time gesture-following indicator pill that glides smoothly on GPU layer
+            val density = LocalDensity.current
             val clampedOffset = pagerOffset.coerceIn(0f, (count - 1).toFloat())
-            val indicatorX = tabWidth * clampedOffset
+            val tabWidthPx = with(density) { tabWidth.toPx() }
 
             Box(
                 modifier = Modifier
-                    .offset(x = indicatorX)
+                    .graphicsLayer {
+                        translationX = tabWidthPx * clampedOffset
+                    }
                     .width(tabWidth)
                     .height(52.dp)
                     .padding(horizontal = 3.dp, vertical = 2.dp)
@@ -135,7 +142,11 @@ fun TabBar(
                     val selectProgress = (1f - diff).coerceIn(0f, 1f)
 
                     val scaleAnim by animateFloatAsState(
-                        targetValue = if (isDragging) 1.15f else 1.0f,
+                        targetValue = if (isDragging) 1.12f else 1.0f,
+                        animationSpec = spring(
+                            dampingRatio = Spring.DampingRatioNoBouncy,
+                            stiffness = Spring.StiffnessMedium
+                        ),
                         label = "tab_scale"
                     )
 

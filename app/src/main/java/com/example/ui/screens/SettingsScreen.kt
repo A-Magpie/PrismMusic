@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Equalizer
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
@@ -51,6 +52,8 @@ import androidx.compose.material3.ButtonDefaults
 import com.example.util.AppLogger
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -88,6 +91,7 @@ import com.example.ui.theme.AccentCyan
 import com.example.ui.theme.AccentRed
 import com.example.ui.theme.AmoledBlack
 import com.example.ui.theme.DarkCardGlass
+import com.example.ui.theme.DarkSurfaceElevated
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
@@ -125,6 +129,10 @@ fun SettingsScreen(
     var lockDisableSeekbar by remember(current.lockDisableSeekbar) { mutableStateOf(current.lockDisableSeekbar) }
     var lockDisablePrevNext by remember(current.lockDisablePrevNext) { mutableStateOf(current.lockDisablePrevNext) }
     var lockDisablePlayPause by remember(current.lockDisablePlayPause) { mutableStateOf(current.lockDisablePlayPause) }
+    var headsetClick1 by remember(current.headsetClick1Action) { mutableStateOf(current.headsetClick1Action) }
+    var headsetClick2 by remember(current.headsetClick2Action) { mutableStateOf(current.headsetClick2Action) }
+    var headsetClick3 by remember(current.headsetClick3Action) { mutableStateOf(current.headsetClick3Action) }
+    var headsetClick4 by remember(current.headsetClick4Action) { mutableStateOf(current.headsetClick4Action) }
 
     var showClearConfirmDialog by remember { mutableStateOf(false) }
     var showLogViewerDialog by remember { mutableStateOf(false) }
@@ -152,7 +160,11 @@ fun SettingsScreen(
                 touchLockDurationMs = touchLockDurationMs.toLong(),
                 lockDisableSeekbar = lockDisableSeekbar,
                 lockDisablePrevNext = lockDisablePrevNext,
-                lockDisablePlayPause = lockDisablePlayPause
+                lockDisablePlayPause = lockDisablePlayPause,
+                headsetClick1Action = headsetClick1,
+                headsetClick2Action = headsetClick2,
+                headsetClick3Action = headsetClick3,
+                headsetClick4Action = headsetClick4
             )
         )
     }
@@ -825,6 +837,117 @@ fun SettingsScreen(
                             contentDescription = null,
                             tint = dynamicAccent
                         )
+                    }
+                }
+
+                // CATEGORY: Wired Headset Single-Button Multi-Click Controls (1x, 2x, 3x, 4x)
+                SettingsCategoryCard(
+                    title = "Headset Button Controls",
+                    icon = Icons.Default.Headphones,
+                    accentColor = dynamicAccent
+                ) {
+                    Text(
+                        text = "Customize single, double, triple, and quadruple click actions for wired headset inline buttons.",
+                        color = TextMuted,
+                        fontSize = 12.sp
+                    )
+
+                    val headsetActionOptions = remember {
+                        listOf(
+                            "PLAY_PAUSE" to "Play / Pause",
+                            "NEXT" to "Next Track",
+                            "PREV" to "Previous Track",
+                            "VOL_UP" to "Volume Up",
+                            "VOL_DOWN" to "Volume Down",
+                            "SEEK_FWD" to "Fast Forward (+10s)",
+                            "SEEK_BWD" to "Rewind (-10s)",
+                            "NONE" to "Do Nothing"
+                        )
+                    }
+
+                    @Composable
+                    fun HeadsetActionRow(
+                        label: String,
+                        selectedKey: String,
+                        onSelected: (String) -> Unit
+                    ) {
+                        var expanded by remember { mutableStateOf(false) }
+                        val selectedLabel = headsetActionOptions.find { it.first == selectedKey }?.second ?: selectedKey
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = label,
+                                color = TextWhite,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Box {
+                                Row(
+                                    modifier = Modifier
+                                        .glassmorphic(shape = RoundedCornerShape(10.dp), backgroundColor = DarkSurfaceElevated)
+                                        .clickable { expanded = true }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = selectedLabel,
+                                        color = dynamicAccent,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowDown,
+                                        contentDescription = null,
+                                        tint = dynamicAccent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                DropdownMenu(
+                                    expanded = expanded,
+                                    onDismissRequest = { expanded = false },
+                                    modifier = Modifier.background(Color(0xFF1A1A1F))
+                                ) {
+                                    headsetActionOptions.forEach { (key, title) ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = title,
+                                                    color = if (key == selectedKey) dynamicAccent else TextWhite,
+                                                    fontWeight = if (key == selectedKey) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            onClick = {
+                                                onSelected(key)
+                                                expanded = false
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HeadsetActionRow("Single Click (1x)", headsetClick1) {
+                        headsetClick1 = it
+                        saveAll()
+                    }
+                    HeadsetActionRow("Double Click (2x)", headsetClick2) {
+                        headsetClick2 = it
+                        saveAll()
+                    }
+                    HeadsetActionRow("Triple Click (3x)", headsetClick3) {
+                        headsetClick3 = it
+                        saveAll()
+                    }
+                    HeadsetActionRow("Quadruple Click (4x)", headsetClick4) {
+                        headsetClick4 = it
+                        saveAll()
                     }
                 }
 

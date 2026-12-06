@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,14 +14,21 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
@@ -141,6 +149,30 @@ fun MainApp(
         }
     }
 
+    val pendingDeleteRequest by viewModel.pendingDeleteRequest.collectAsState()
+    val deleteResultLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val batch = viewModel.pendingDeleteRequest.value
+        if (result.resultCode == Activity.RESULT_OK && batch != null) {
+            viewModel.onDeleteConfirmed(batch.songs)
+        } else {
+            viewModel.onDeleteCancelled()
+        }
+    }
+
+    LaunchedEffect(pendingDeleteRequest) {
+        val batch = pendingDeleteRequest ?: return@LaunchedEffect
+        try {
+            deleteResultLauncher.launch(
+                IntentSenderRequest.Builder(batch.intentSender).build()
+            )
+        } catch (e: Exception) {
+            com.example.util.AppLogger.e("MainActivity", "Failed to launch system delete confirmation", e)
+            viewModel.onDeleteCancelled()
+        }
+    }
+
     LaunchedEffect(Unit) {
         val needRequest = permissionsToRequest.any {
             ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
@@ -194,15 +226,27 @@ fun MainApp(
     LaunchedEffect(selectedTab) {
         val targetIdx = tabList.indexOf(selectedTab)
         if (targetIdx >= 0 && targetIdx != pagerState.currentPage) {
-            pagerState.animateScrollToPage(targetIdx)
+            pagerState.animateScrollToPage(
+                page = targetIdx,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow
+                )
+            )
         }
     }
 
-    LaunchedEffect(pagerState.currentPage) {
-        val tab = tabList.getOrNull(pagerState.currentPage)
-        if (tab != null && tab != viewModel.selectedTab.value) {
-            viewModel.selectedTab.value = tab
-        }
+    LaunchedEffect(pagerState, tabList) {
+        snapshotFlow { pagerState.settledPage }
+            .distinctUntilChanged()
+            .collect { settled ->
+                if (!pagerState.isScrollInProgress) {
+                    val tab = tabList.getOrNull(settled)
+                    if (tab != null && tab != viewModel.selectedTab.value) {
+                        viewModel.selectedTab.value = tab
+                    }
+                }
+            }
     }
 
     val isAnyDialogOpen = isSettingsOpen ||
@@ -230,10 +274,6 @@ fun MainApp(
             selectedPlaylist != null -> viewModel.selectedPlaylist.value = null
             selectedTab != TabType.SONGS -> {
                 viewModel.selectedTab.value = TabType.SONGS
-                coroutineScope.launch {
-                    val songsIdx = tabList.indexOf(TabType.SONGS)
-                    if (songsIdx >= 0) pagerState.animateScrollToPage(songsIdx)
-                }
             }
         }
     }
@@ -289,7 +329,6 @@ fun MainApp(
                             tabOrder = tabList,
                             onTabSelected = {
                                 viewModel.selectedTab.value = it
-                                coroutineScope.launch { pagerState.animateScrollToPage(tabList.indexOf(it)) }
                             },
                             onReorderTabs = { from, to ->
                                 viewModel.reorderTabs(from, to)
@@ -351,6 +390,7 @@ fun MainApp(
                 // Active Tab Screen Content with Swipe Gestures
                 HorizontalPager(
                     state = pagerState,
+                    beyondViewportPageCount = 1,
                     modifier = Modifier.weight(1f)
                 ) { page ->
                     when (tabList[page]) {
@@ -383,7 +423,6 @@ fun MainApp(
                         tabOrder = tabList,
                         onTabSelected = {
                             viewModel.selectedTab.value = it
-                            coroutineScope.launch { pagerState.animateScrollToPage(tabList.indexOf(it)) }
                         },
                         onReorderTabs = { from, to ->
                             viewModel.reorderTabs(from, to)
@@ -407,8 +446,20 @@ fun MainApp(
             // with the last played track loaded (paused). Swipe down transitions to Mini Player.)
             AnimatedVisibility(
                 visible = isNowPlayingExpanded,
-                enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
-                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+                enter = slideInVertically(
+                    initialOffsetY = { it },
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)),
+                exit = slideOutVertically(
+                    targetOffsetY = { it },
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                ) + fadeOut(animationSpec = tween(200, easing = FastOutSlowInEasing)),
                 modifier = Modifier.fillMaxSize()
             ) {
                 NowPlayingScreen(viewModel = viewModel)
@@ -441,8 +492,20 @@ fun MainApp(
             // Preferences & Settings Screen (Full categorized screen)
             AnimatedVisibility(
                 visible = isSettingsOpen,
-                enter = slideInHorizontally(initialOffsetX = { it }) + fadeIn(),
-                exit = slideOutHorizontally(targetOffsetX = { it }) + fadeOut(),
+                enter = slideInHorizontally(
+                    initialOffsetX = { it },
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing)),
+                exit = slideOutHorizontally(
+                    targetOffsetX = { it },
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    )
+                ) + fadeOut(animationSpec = tween(200, easing = FastOutSlowInEasing)),
                 modifier = Modifier.fillMaxSize()
             ) {
                 SettingsScreen(

@@ -37,6 +37,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -88,9 +91,86 @@ class AudioPlaybackService : MediaSessionService() {
         private set
     var repeatMode: Int = 0 // 0 = off, 1 = all, 2 = one
         private set
+    private val _repeatModeFlow = MutableStateFlow(0)
+    val repeatModeFlow: StateFlow<Int> = _repeatModeFlow.asStateFlow()
+
     var shuffleEnabled: Boolean = false
         private set
+    private val _shuffleEnabledFlow = MutableStateFlow(false)
+    val shuffleEnabledFlow: StateFlow<Boolean> = _shuffleEnabledFlow.asStateFlow()
+
     private var originalQueue: List<Song> = emptyList()
+
+    // Wired headset single-button multi-click (1x, 2x, 3x, 4x) state & customizable actions
+    @Volatile var headsetClick1Action: String = "PLAY_PAUSE"
+    @Volatile var headsetClick2Action: String = "NEXT"
+    @Volatile var headsetClick3Action: String = "PREV"
+    @Volatile var headsetClick4Action: String = "NONE"
+
+    private var headsetClickCount = 0
+    private var headsetClickJob: Job? = null
+
+    fun updateHeadsetActions(c1: String, c2: String, c3: String, c4: String) {
+        headsetClick1Action = c1
+        headsetClick2Action = c2
+        headsetClick3Action = c3
+        headsetClick4Action = c4
+        AppLogger.i("AudioPlaybackService", "Updated headset actions: 1x=$c1, 2x=$c2, 3x=$c3, 4x=$c4")
+    }
+
+    private fun handleHeadsetMultiClick() {
+        headsetClickCount++
+        headsetClickJob?.cancel()
+        AppLogger.d("AudioPlaybackService", "Headset button click #$headsetClickCount")
+        if (headsetClickCount >= 4) {
+            val count = 4
+            headsetClickCount = 0
+            executeHeadsetActionForCount(count)
+        } else {
+            headsetClickJob = serviceScope.launch(Dispatchers.Main) {
+                delay(420L)
+                val count = headsetClickCount
+                headsetClickCount = 0
+                if (count > 0) {
+                    executeHeadsetActionForCount(count)
+                }
+            }
+        }
+    }
+
+    private fun executeHeadsetActionForCount(count: Int) {
+        val action = when (count) {
+            1 -> headsetClick1Action
+            2 -> headsetClick2Action
+            3 -> headsetClick3Action
+            else -> headsetClick4Action
+        }
+        AppLogger.i("AudioPlaybackService", "Executing headset action for ${count}x click: $action")
+        when (action) {
+            "PLAY_PAUSE" -> togglePlayPause()
+            "NEXT" -> playNext()
+            "PREV" -> playPrevious()
+            "VOL_UP" -> {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_RAISE, AudioManager.FLAG_SHOW_UI)
+            }
+            "VOL_DOWN" -> {
+                val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                am?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI)
+            }
+            "SEEK_FWD" -> {
+                val cur = playerEngine.currentPosition.value
+                val dur = playerEngine.duration.value.coerceAtLeast(0L)
+                playerEngine.seekTo((cur + 10_000L).coerceIn(0L, dur))
+            }
+            "SEEK_BWD" -> {
+                val cur = playerEngine.currentPosition.value
+                val dur = playerEngine.duration.value.coerceAtLeast(0L)
+                playerEngine.seekTo((cur - 10_000L).coerceIn(0L, dur))
+            }
+            "NONE" -> { /* No action */ }
+        }
+    }
 
     // Volume monitoring: auto-pause on 0 volume, DO NOT auto-play when increased
     private val volumeChangeReceiver = object : BroadcastReceiver() {
@@ -158,34 +238,42 @@ class AudioPlaybackService : MediaSessionService() {
                     intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                 }
 
-                if (keyEvent != null && keyEvent.action == KeyEvent.ACTION_DOWN) {
-                    AppLogger.i("AudioPlaybackService", "Bluetooth/MediaButton event received: keyCode=${keyEvent.keyCode}")
-                    when (keyEvent.keyCode) {
-                        KeyEvent.KEYCODE_MEDIA_NEXT,
-                        KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
-                        KeyEvent.KEYCODE_MEDIA_STEP_FORWARD -> {
-                            playNext()
-                            return true
+                if (keyEvent != null) {
+                    val isSingleHeadsetKey = (keyEvent.keyCode == KeyEvent.KEYCODE_HEADSETHOOK ||
+                            keyEvent.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+                    if (isSingleHeadsetKey) {
+                        if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                            AppLogger.i("AudioPlaybackService", "Headset/MediaButton click received: keyCode=${keyEvent.keyCode}")
+                            handleHeadsetMultiClick()
                         }
-                        KeyEvent.KEYCODE_MEDIA_PREVIOUS,
-                        KeyEvent.KEYCODE_MEDIA_REWIND,
-                        KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD -> {
-                            playPrevious()
-                            return true
-                        }
-                        KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-                        KeyEvent.KEYCODE_HEADSETHOOK -> {
-                            togglePlayPause()
-                            return true
-                        }
-                        KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                            playerEngine.play()
-                            return true
-                        }
-                        KeyEvent.KEYCODE_MEDIA_PAUSE,
-                        KeyEvent.KEYCODE_MEDIA_STOP -> {
-                            playerEngine.pause()
-                            return true
+                        // Consume both ACTION_DOWN and ACTION_UP so Media3 doesn't fire a duplicate toggle
+                        return true
+                    }
+
+                    if (keyEvent.action == KeyEvent.ACTION_DOWN && keyEvent.repeatCount == 0) {
+                        AppLogger.i("AudioPlaybackService", "Bluetooth/MediaButton event received: keyCode=${keyEvent.keyCode}")
+                        when (keyEvent.keyCode) {
+                            KeyEvent.KEYCODE_MEDIA_NEXT,
+                            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                            KeyEvent.KEYCODE_MEDIA_STEP_FORWARD -> {
+                                playNext()
+                                return true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                            KeyEvent.KEYCODE_MEDIA_REWIND,
+                            KeyEvent.KEYCODE_MEDIA_STEP_BACKWARD -> {
+                                playPrevious()
+                                return true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                                playerEngine.play()
+                                return true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_PAUSE,
+                            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                                playerEngine.pause()
+                                return true
+                            }
                         }
                     }
                 }
@@ -262,8 +350,20 @@ class AudioPlaybackService : MediaSessionService() {
             }
         }
 
-        // Restore saved playback state and queue immediately so widgets and MiniPlayer are never empty
+        // Restore saved playback state, headset settings, and queue immediately so widgets and MiniPlayer are never empty
         serviceScope.launch(Dispatchers.IO) {
+            try {
+                val appSettings = repository.getAppSettingsSync()
+                updateHeadsetActions(
+                    appSettings.headsetClick1Action,
+                    appSettings.headsetClick2Action,
+                    appSettings.headsetClick3Action,
+                    appSettings.headsetClick4Action
+                )
+            } catch (e: Exception) {
+                AppLogger.w("AudioPlaybackService", "Error loading headset settings", e)
+            }
+
             try {
                 val saved = repository.getPlaybackStateSync()
                 val allSongs = repository.allSongs.firstOrNull() ?: emptyList()
@@ -275,11 +375,19 @@ class AudioPlaybackService : MediaSessionService() {
                         if (ordered.isNotEmpty()) ordered else allSongs
                     } else allSongs
 
+                    val originalQueueList = if (!saved.originalQueueSongIds.isNullOrBlank()) {
+                        val ids = saved.originalQueueSongIds.split(",").mapNotNull { it.trim().toLongOrNull() }
+                        val map = repository.getSongsByIds(ids).associateBy { it.id }
+                        val ordered = ids.mapNotNull { map[it] }
+                        if (ordered.isNotEmpty()) ordered else queueList
+                    } else queueList
+
                     val targetSong = if (saved.currentSongId != null) {
                         repository.getSongById(saved.currentSongId) ?: queueList.firstOrNull()
                     } else queueList.firstOrNull()
 
-                    val targetIdx = if (saved.currentQueueIndex in queueList.indices) {
+                    val targetIdx = if (saved.currentQueueIndex in queueList.indices &&
+                        (targetSong == null || queueList[saved.currentQueueIndex].id == targetSong.id)) {
                         saved.currentQueueIndex
                     } else {
                         queueList.indexOfFirst { it.id == targetSong?.id }.coerceAtLeast(0)
@@ -287,15 +395,7 @@ class AudioPlaybackService : MediaSessionService() {
 
                     withContext(Dispatchers.Main) {
                         if (queue.isEmpty()) {
-                            queue.clear()
-                            queue.addAll(queueList)
-                            originalQueue = queueList.toList()
-                            currentQueueIndex = targetIdx
-                            currentSong = queueList.getOrNull(targetIdx) ?: targetSong
-                            repeatMode = saved.repeatMode
-                            shuffleEnabled = saved.shuffleEnabled
-
-                            // Restore EQ & FX settings
+                            // Restore EQ, FX & Smart Volume settings
                             try {
                                 playerEngine.setEqualizerEnabled(saved.eqEnabled)
                                 val bands = saved.eqBandLevels.split(",").mapNotNull { it.trim().toIntOrNull() }
@@ -306,27 +406,22 @@ class AudioPlaybackService : MediaSessionService() {
                                 playerEngine.setVirtualizer(saved.eqVirtualizer)
                                 playerEngine.setReverbPreset(saved.eqReverbPreset)
                                 playerEngine.setSpeed(saved.playbackSpeed)
-                                AppLogger.i("AudioPlaybackService", "Restored EQ state: eqEnabled=${saved.eqEnabled}, bassBoost=${saved.eqBassBoost}")
+                                playerEngine.setSmartVolumeEnabled(saved.smartVolumeEnabled)
+                                playerEngine.setSmartVolumeCeilingDb(saved.smartVolumeCeilingDb)
+                                AppLogger.i("AudioPlaybackService", "Restored EQ & SmartVolume state: eqEnabled=${saved.eqEnabled}, smartVol=${saved.smartVolumeEnabled}(${saved.smartVolumeCeilingDb}dB)")
                             } catch (e: Exception) {
-                                AppLogger.w("AudioPlaybackService", "Failed to restore EQ settings", e)
+                                AppLogger.w("AudioPlaybackService", "Failed to restore EQ/SmartVolume settings", e)
                             }
 
-                            if (currentSong != null) {
-                                playerEngine.prepareTrack(currentSong!!, saved.currentPosition, playWhenReady = false)
-                            }
-
-                            updateNotification()
-                            WidgetUpdateHelper.updateWidgets(
-                                applicationContext,
-                                currentSong,
-                                getNextSong(),
-                                false,
-                                saved.currentPosition,
-                                currentSong?.duration ?: 0L
+                            restoreQueueState(
+                                restoredQueue = queueList,
+                                restoredOriginalQueue = originalQueueList,
+                                targetIndex = targetIdx,
+                                startPosition = saved.currentPosition,
+                                savedShuffle = saved.shuffleEnabled,
+                                savedRepeat = saved.repeatMode
                             )
-                            onTrackChanged?.invoke(currentSong)
-                            onQueueChanged?.invoke(queue)
-                            AppLogger.i("AudioPlaybackService", "Restored playback state on service start: ${currentSong?.title} at ${saved.currentPosition}ms (queue=${queue.size})")
+                            AppLogger.i("AudioPlaybackService", "Restored playback state on service start: ${currentSong?.title} at ${saved.currentPosition}ms (queue=${queue.size}, idx=$currentQueueIndex, shuffle=$shuffleEnabled)")
                         }
                     }
                 }
@@ -472,7 +567,7 @@ class AudioPlaybackService : MediaSessionService() {
 
     fun setQueue(songs: List<Song>, startIndex: Int = 0, playImmediately: Boolean = true) {
         if (songs.isEmpty()) return
-        originalQueue = songs
+        originalQueue = songs.toList()
         queue = if (shuffleEnabled) {
             val selected = songs.getOrNull(startIndex)
             val rest = songs.filter { it.id != selected?.id }.shuffled()
@@ -485,6 +580,45 @@ class AudioPlaybackService : MediaSessionService() {
         loadTrack(song, 0L, playImmediately)
         onQueueChanged?.invoke(queue)
         saveCurrentPlaybackState()
+    }
+
+    /**
+     * Restores exact saved queue, originalQueue, index, shuffle and repeat flags verbatim
+     * WITHOUT reshuffling or moving the current song to index 0.
+     */
+    fun restoreQueueState(
+        restoredQueue: List<Song>,
+        restoredOriginalQueue: List<Song>,
+        targetIndex: Int,
+        startPosition: Long,
+        savedShuffle: Boolean,
+        savedRepeat: Int
+    ) {
+        if (restoredQueue.isEmpty()) return
+        queue.clear()
+        queue.addAll(restoredQueue)
+        originalQueue = if (restoredOriginalQueue.isNotEmpty()) restoredOriginalQueue.toList() else restoredQueue.toList()
+        currentQueueIndex = targetIndex.coerceIn(0, queue.size - 1)
+        currentSong = queue.getOrNull(currentQueueIndex)
+        shuffleEnabled = savedShuffle
+        _shuffleEnabledFlow.value = savedShuffle
+        repeatMode = savedRepeat
+        _repeatModeFlow.value = savedRepeat
+
+        if (currentSong != null) {
+            playerEngine.prepareTrack(currentSong!!, startPosition, playWhenReady = false)
+        }
+        updateNotification()
+        WidgetUpdateHelper.updateWidgets(
+            applicationContext,
+            currentSong,
+            getNextSong(),
+            false,
+            startPosition,
+            currentSong?.duration ?: 0L
+        )
+        onTrackChanged?.invoke(currentSong)
+        onQueueChanged?.invoke(queue)
     }
 
     fun playTrack(song: Song) {
@@ -578,10 +712,41 @@ class AudioPlaybackService : MediaSessionService() {
     }
 
     fun removeFromQueue(songId: Long) {
+        originalQueue = originalQueue.filter { it.id != songId }
         val idx = queue.indexOfFirst { it.id == songId }
         if (idx != -1) {
             removeFromQueue(idx)
         }
+    }
+
+    fun removeSongsFromQueue(songIds: Set<Long>) {
+        if (songIds.isEmpty()) return
+        val wasCurrentDeleted = currentSong?.id in songIds
+        originalQueue = originalQueue.filter { it.id !in songIds }
+        val newQueue = mutableListOf<Song>()
+        var newIndex = currentQueueIndex
+        queue.forEachIndexed { idx, song ->
+            if (song.id in songIds) {
+                if (idx < currentQueueIndex) newIndex--
+            } else {
+                newQueue.add(song)
+            }
+        }
+        queue.clear()
+        queue.addAll(newQueue)
+        if (queue.isEmpty()) {
+            currentSong = null
+            currentQueueIndex = 0
+            playerEngine.pause()
+        } else {
+            currentQueueIndex = newIndex.coerceIn(0, queue.size - 1)
+            if (wasCurrentDeleted) {
+                queue.getOrNull(currentQueueIndex)?.let { loadTrack(it, 0L, playerEngine.isPlaying.value) }
+            }
+        }
+        onQueueChanged?.invoke(queue)
+        updateNotification()
+        saveCurrentPlaybackState()
     }
 
     fun updateSongInQueue(updatedSong: Song) {
@@ -606,8 +771,9 @@ class AudioPlaybackService : MediaSessionService() {
 
     fun setQueueWithShuffle(songs: List<Song>, startIndex: Int = 0, playImmediately: Boolean = true) {
         if (songs.isEmpty()) return
-        originalQueue = songs
+        originalQueue = songs.toList()
         shuffleEnabled = true
+        _shuffleEnabledFlow.value = true
         val selected = songs.getOrNull(startIndex) ?: songs.first()
         val rest = songs.filter { it.id != selected.id }.shuffled()
         queue = (listOf(selected) + rest).toMutableList()
@@ -666,14 +832,20 @@ class AudioPlaybackService : MediaSessionService() {
 
     fun toggleRepeatMode() {
         repeatMode = (repeatMode + 1) % 3
+        _repeatModeFlow.value = repeatMode
         AppLogger.i("AudioPlaybackService", "toggleRepeatMode -> $repeatMode (0=OFF, 1=ALL, 2=ONE)")
+        saveCurrentPlaybackState()
     }
 
     fun toggleShuffle() {
         shuffleEnabled = !shuffleEnabled
+        _shuffleEnabledFlow.value = shuffleEnabled
         AppLogger.i("AudioPlaybackService", "toggleShuffle -> $shuffleEnabled")
         val current = currentSong
         if (shuffleEnabled) {
+            if (originalQueue.isEmpty()) {
+                originalQueue = queue.toList()
+            }
             val rest = queue.filter { it.id != current?.id }.shuffled()
             queue = (listOfNotNull(current) + rest).toMutableList()
             currentQueueIndex = 0
@@ -684,6 +856,7 @@ class AudioPlaybackService : MediaSessionService() {
             }
         }
         onQueueChanged?.invoke(queue)
+        saveCurrentPlaybackState()
     }
 
     fun loadTrack(song: Song, startPosition: Long = 0L, playImmediately: Boolean = false) {
@@ -722,6 +895,7 @@ class AudioPlaybackService : MediaSessionService() {
         val song = currentSong ?: return
         // Defensive snapshot taken synchronously on the calling thread to prevent ConcurrentModificationException
         val queueSnapshot = queue.toList()
+        val originalQueueSnapshot = originalQueue.toList()
         val currentPos = playerEngine.currentPosition.value
         val isPlayingState = playerEngine.isPlaying.value
         val queueIdx = currentQueueIndex
@@ -733,14 +907,18 @@ class AudioPlaybackService : MediaSessionService() {
         val eqBass = playerEngine.bassBoostLevel.value
         val eqVirt = playerEngine.virtualizerLevel.value
         val eqRev = playerEngine.reverbPreset.value
+        val smartVolEn = playerEngine.smartVolumeEnabled.value
+        val smartVolDb = playerEngine.smartVolumeCeilingDb.value
 
         serviceScope.launch(Dispatchers.IO) {
             val queueIdsStr = queueSnapshot.joinToString(",") { it.id.toString() }
+            val originalQueueIdsStr = originalQueueSnapshot.joinToString(",") { it.id.toString() }
             val state = com.example.data.model.PlaybackStateEntity(
                 currentSongId = song.id,
                 currentPosition = currentPos,
                 isPlaying = isPlayingState,
                 queueSongIds = queueIdsStr,
+                originalQueueSongIds = originalQueueIdsStr,
                 currentQueueIndex = queueIdx,
                 repeatMode = rMode,
                 shuffleEnabled = sEnabled,
@@ -749,7 +927,9 @@ class AudioPlaybackService : MediaSessionService() {
                 eqBandLevels = eqBands,
                 eqBassBoost = eqBass,
                 eqVirtualizer = eqVirt,
-                eqReverbPreset = eqRev
+                eqReverbPreset = eqRev,
+                smartVolumeEnabled = smartVolEn,
+                smartVolumeCeilingDb = smartVolDb
             )
             repository.savePlaybackState(state)
         }

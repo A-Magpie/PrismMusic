@@ -8,6 +8,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.audiofx.BassBoost
+import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.media.audiofx.PresetReverb
 import android.media.audiofx.Virtualizer
@@ -75,9 +76,19 @@ class AudioPlayerEngine(
     private var bassBoost: BassBoost? = null
     private var virtualizer: Virtualizer? = null
     private var presetReverb: PresetReverb? = null
+    private var dynamicsProcessing: DynamicsProcessing? = null
+    private var lastAudioSessionId: Int = 0
 
     private val _eqEnabled = MutableStateFlow(false)
     val eqEnabled: StateFlow<Boolean> = _eqEnabled.asStateFlow()
+
+    // Smart Volume (Independent Output dB Limiter / Loudness Normalizer)
+    private val _smartVolumeEnabled = MutableStateFlow(false)
+    val smartVolumeEnabled: StateFlow<Boolean> = _smartVolumeEnabled.asStateFlow()
+
+    // Output ceiling in dB (-15.0f dB to 0.0f dB, default -6.0f dB)
+    private val _smartVolumeCeilingDb = MutableStateFlow(-6.0f)
+    val smartVolumeCeilingDb: StateFlow<Float> = _smartVolumeCeilingDb.asStateFlow()
 
     // 10 bands normalized levels (-100 to 100)
     private val _bandLevels = MutableStateFlow(IntArray(10) { 0 })
@@ -355,6 +366,7 @@ class AudioPlayerEngine(
     // Audio FX & Equalizer setup
     private fun setupAudioFx(audioSessionId: Int) {
         if (audioSessionId == 0) return
+        lastAudioSessionId = audioSessionId
         try {
             if (equalizer == null) {
                 equalizer = Equalizer(0, audioSessionId).apply {
@@ -400,8 +412,109 @@ class AudioPlayerEngine(
                 presetReverb?.enabled = _eqEnabled.value
                 presetReverb?.preset = _reverbPreset.value
             }
+            setupSmartVolume(audioSessionId)
         } catch (e: Exception) {
             Log.e(TAG, "Error initializing Audio FX: ${e.message}")
+        }
+    }
+
+    private fun setupSmartVolume(audioSessionId: Int) {
+        if (audioSessionId == 0) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                if (dynamicsProcessing == null) {
+                    val config = DynamicsProcessing.Config.Builder(
+                        DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                        1, // channelCount
+                        false, 0, // preEq
+                        true, 1,  // mbc (1-band compressor for loudness leveling)
+                        false, 0, // postEq
+                        true      // limiter (strict dB ceiling)
+                    ).build()
+                    dynamicsProcessing = DynamicsProcessing(0, audioSessionId, config)
+                }
+                applySmartVolumeToHardware()
+            } catch (e: Exception) {
+                AppLogger.w(TAG, "Error initializing Smart Volume DynamicsProcessing: ${e.message}")
+            }
+        } else {
+            applySmartVolumeFallback()
+        }
+    }
+
+    private fun applySmartVolumeToHardware() {
+        val enabled = _smartVolumeEnabled.value
+        val ceilingDb = _smartVolumeCeilingDb.value.coerceIn(-15.0f, 0.0f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val dp = dynamicsProcessing ?: return
+            try {
+                dp.enabled = enabled
+                if (enabled) {
+                    // Multi-band compressor: gently evens out loud vs quiet tracks
+                    val mbcBand = DynamicsProcessing.MbcBand(
+                        true,
+                        20000f, // full spectrum cutoff
+                        10f,    // attackTime ms
+                        120f,   // releaseTime ms
+                        3.5f,   // compression ratio
+                        (ceilingDb - 6.0f).coerceAtLeast(-30.0f), // threshold dB
+                        6.0f,   // kneeWidth dB
+                        -70.0f, // noiseGateThreshold dB
+                        1.0f,   // expanderRatio
+                        0.0f,   // preGain dB
+                        0.0f    // postGain dB
+                    )
+                    dp.setMbcBandAllChannelsTo(0, mbcBand)
+
+                    // Brickwall-style Output Limiter: strictly caps output at ceilingDb
+                    val limiter = DynamicsProcessing.Limiter(
+                        true,
+                        true,
+                        0,
+                        1.0f,   // fast attack ms
+                        60.0f,  // smooth release ms
+                        10.0f,  // high ratio for strict limiting
+                        ceilingDb, // output ceiling in dB
+                        0.0f    // postGain dB
+                    )
+                    dp.setLimiterAllChannelsTo(limiter)
+                }
+            } catch (e: Exception) {
+                AppLogger.w(TAG, "Error applying Smart Volume parameters: ${e.message}")
+            }
+        } else {
+            applySmartVolumeFallback()
+        }
+    }
+
+    private fun applySmartVolumeFallback() {
+        runOnMainThread {
+            if (_smartVolumeEnabled.value) {
+                val ceilingDb = _smartVolumeCeilingDb.value.coerceIn(-15.0f, 0.0f)
+                val linear = Math.pow(10.0, ceilingDb / 20.0).toFloat().coerceIn(0.18f, 1.0f)
+                exoPlayer.volume = linear
+            } else {
+                exoPlayer.volume = 1.0f
+            }
+        }
+    }
+
+    fun setSmartVolumeEnabled(enabled: Boolean) {
+        _smartVolumeEnabled.value = enabled
+        AppLogger.i(TAG, "setSmartVolumeEnabled: $enabled (ceiling=${_smartVolumeCeilingDb.value}dB)")
+        if (dynamicsProcessing == null && lastAudioSessionId != 0) {
+            setupSmartVolume(lastAudioSessionId)
+        } else {
+            applySmartVolumeToHardware()
+        }
+    }
+
+    fun setSmartVolumeCeilingDb(ceilingDb: Float) {
+        _smartVolumeCeilingDb.value = ceilingDb.coerceIn(-15.0f, 0.0f)
+        if (dynamicsProcessing == null && lastAudioSessionId != 0) {
+            setupSmartVolume(lastAudioSessionId)
+        } else {
+            applySmartVolumeToHardware()
         }
     }
 
@@ -487,6 +600,9 @@ class AudioPlayerEngine(
         bassBoost?.release()
         virtualizer?.release()
         presetReverb?.release()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try { dynamicsProcessing?.release() } catch (_: Exception) {}
+        }
         exoPlayer.release()
     }
 }

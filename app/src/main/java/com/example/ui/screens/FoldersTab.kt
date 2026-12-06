@@ -75,6 +75,7 @@ import com.example.ui.components.FloatingScrollbar
 import com.example.ui.components.MultiSelectActionBar
 import com.example.ui.components.SongGridItem
 import com.example.ui.components.SongItemCard
+import com.example.ui.components.ReorderableCustomOrderList
 import com.example.ui.components.SortHeader
 import com.example.ui.dialogs.AddToPlaylistBatchDialog
 import com.example.ui.dialogs.AddToPlaylistDialog
@@ -191,7 +192,10 @@ fun FoldersTab(
     // If currentDirectoryPath is null and multiple storage roots exist: show storage roots
     val isShowingStorageRoots = activePath == null && storageRoots.size > 1
 
-    val subdirectories = remember(songs, allFolderPaths, activePath, isShowingStorageRoots, storageRoots, sortBy, sortDirection) {
+    val customOrders by viewModel.customOrders.collectAsState()
+    var isEditingOrder by remember(activePath) { mutableStateOf(false) }
+
+    val subdirectories = remember(songs, allFolderPaths, activePath, isShowingStorageRoots, storageRoots, sortBy, sortDirection, customOrders) {
         if (isShowingStorageRoots) {
             storageRoots.map { rootPath ->
                 val name = if (rootPath == "/storage/emulated/0" || rootPath == "/sdcard") "Internal Storage"
@@ -237,22 +241,26 @@ fun FoldersTab(
                 )
             }
 
-            val sorted = when (sortBy) {
-                SortBy.TITLE -> list.sortedBy { it.name.lowercase() }
-                SortBy.DATE_MODIFIED -> list.sortedBy { it.tracks.maxOfOrNull { s -> s.dateModified } ?: 0L }
-                SortBy.DATE_ADDED -> list.sortedBy { it.tracks.maxOfOrNull { s -> s.dateAdded } ?: 0L }
-                SortBy.DURATION -> list.sortedBy { it.tracks.sumOf { s -> s.duration } }
-                SortBy.PLAY_COUNT -> list.sortedBy { it.tracks.sumOf { s -> s.playCount } }
-                SortBy.CUSTOM -> list
+            if (sortBy == SortBy.CUSTOM) {
+                viewModel.applyCustomOrder("folder_dirs:$activePath", list) { it.path }
+            } else {
+                val sorted = when (sortBy) {
+                    SortBy.TITLE -> list.sortedBy { it.name.lowercase() }
+                    SortBy.DATE_MODIFIED -> list.sortedBy { it.tracks.maxOfOrNull { s -> s.dateModified } ?: 0L }
+                    SortBy.DATE_ADDED -> list.sortedBy { it.tracks.maxOfOrNull { s -> s.dateAdded } ?: 0L }
+                    SortBy.DURATION -> list.sortedBy { it.tracks.sumOf { s -> s.duration } }
+                    SortBy.PLAY_COUNT -> list.sortedBy { it.tracks.sumOf { s -> s.playCount } }
+                    SortBy.CUSTOM -> list
+                }
+                if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
             }
-            if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
         } else {
             emptyList()
         }
     }
 
     // Direct songs in active directory
-    val directSongs = remember(songs, activePath, isShowingStorageRoots, sortBy, sortDirection) {
+    val directSongs = remember(songs, activePath, isShowingStorageRoots, sortBy, sortDirection, customOrders) {
         if (isShowingStorageRoots || activePath == null) {
             emptyList()
         } else {
@@ -260,15 +268,19 @@ fun FoldersTab(
                 val p = s.folderPath.ifBlank { File(s.path).parent ?: "" }.trimEnd('/')
                 p == activePath
             }
-            val sorted = when (sortBy) {
-                SortBy.TITLE -> raw.sortedBy { it.title.lowercase() }
-                SortBy.DATE_MODIFIED -> raw.sortedBy { it.dateModified }
-                SortBy.DATE_ADDED -> raw.sortedBy { it.dateAdded }
-                SortBy.DURATION -> raw.sortedBy { it.duration }
-                SortBy.PLAY_COUNT -> raw.sortedBy { it.playCount }
-                SortBy.CUSTOM -> raw
+            if (sortBy == SortBy.CUSTOM) {
+                viewModel.applyCustomOrder("folder_songs:$activePath", raw) { it.id.toString() }
+            } else {
+                val sorted = when (sortBy) {
+                    SortBy.TITLE -> raw.sortedBy { it.title.lowercase() }
+                    SortBy.DATE_MODIFIED -> raw.sortedBy { it.dateModified }
+                    SortBy.DATE_ADDED -> raw.sortedBy { it.dateAdded }
+                    SortBy.DURATION -> raw.sortedBy { it.duration }
+                    SortBy.PLAY_COUNT -> raw.sortedBy { it.playCount }
+                    SortBy.CUSTOM -> raw
+                }
+                if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
             }
-            if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
         }
     }
 
@@ -452,7 +464,10 @@ fun FoldersTab(
                 itemCount = subdirectories.size + directSongs.size,
                 sortBy = sortBy,
                 sortDirection = sortDirection,
-                onSortByChanged = { viewModel.setTabSort("folders", newSortBy = it) },
+                onSortByChanged = {
+                    if (it != SortBy.CUSTOM) isEditingOrder = false
+                    viewModel.setTabSort("folders", newSortBy = it)
+                },
                 onToggleDirection = {
                     viewModel.setTabSort(
                         "folders",
@@ -462,12 +477,63 @@ fun FoldersTab(
                 },
                 layoutMode = layoutMode,
                 onLayoutModeChanged = { viewModel.setLayoutMode("folders", it) },
-                accentColor = dynamicAccent
+                accentColor = dynamicAccent,
+                isEditingOrder = isEditingOrder,
+                onToggleEditOrder = if (!isShowingStorageRoots && activePath != null) {
+                    { isEditingOrder = !isEditingOrder }
+                } else null
             )
 
             if (subdirectories.isEmpty() && directSongs.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text("No audio files found in this folder", color = TextMuted, fontSize = 15.sp)
+                }
+            } else if (isEditingOrder && sortBy == SortBy.CUSTOM && activePath != null) {
+                val combined = remember(subdirectories, directSongs) {
+                    subdirectories.map { it as Any } + directSongs.map { it as Any }
+                }
+                ReorderableCustomOrderList(
+                    items = combined,
+                    keySelector = { entry ->
+                        when (entry) {
+                            is SubfolderItem -> "dir:${entry.path}"
+                            is Song -> "song:${entry.id}"
+                            else -> entry.hashCode().toString()
+                        }
+                    },
+                    accentColor = dynamicAccent,
+                    onOrderChanged = { newList ->
+                        val newDirs = newList.filterIsInstance<SubfolderItem>().map { it.path }
+                        val newSongs = newList.filterIsInstance<Song>().map { it.id.toString() }
+                        if (newDirs.isNotEmpty()) viewModel.saveCustomOrder("folder_dirs:$activePath", newDirs)
+                        if (newSongs.isNotEmpty()) viewModel.saveCustomOrder("folder_songs:$activePath", newSongs)
+                    }
+                ) { entry, _ ->
+                    when (entry) {
+                        is SubfolderItem -> FolderListItem(
+                            item = entry,
+                            isSelected = false,
+                            isSelectionMode = false,
+                            onClick = {},
+                            onLongClick = {},
+                            accentColor = dynamicAccent,
+                            isCompact = (layoutMode == ViewLayoutMode.LIST_COMPACT)
+                        )
+                        is Song -> SongItemCard(
+                            song = entry,
+                            isPlaying = isPlaying,
+                            isCurrent = (currentSong?.id == entry.id),
+                            onClick = {},
+                            onPlayNext = {},
+                            onAddToQueue = {},
+                            onAddToPlaylist = {},
+                            onEditTags = {},
+                            onToggleFavorite = {},
+                            onDelete = {},
+                            accentColor = dynamicAccent,
+                            isCompact = (layoutMode == ViewLayoutMode.LIST_COMPACT)
+                        )
+                    }
                 }
             } else {
                 Box(modifier = Modifier.fillMaxSize()) {

@@ -59,12 +59,14 @@ import com.example.data.model.Song
 import com.example.ui.components.FloatingScrollbar
 import com.example.ui.components.SongGridItem
 import com.example.ui.components.SongItemCard
+import com.example.ui.components.ReorderableCustomOrderList
 import com.example.ui.components.SortHeader
 import com.example.ui.dialogs.AddToPlaylistDialog
 import com.example.ui.theme.AmoledBlack
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextWhite
 import com.example.ui.viewmodel.MusicViewModel
+import com.example.ui.viewmodel.SortBy
 import com.example.ui.viewmodel.SortDirection
 import com.example.ui.viewmodel.ViewLayoutMode
 import kotlinx.coroutines.launch
@@ -234,12 +236,17 @@ fun SongsTab(
                 }
             }
 
+            var isEditingOrder by remember { mutableStateOf(false) }
+
             // Sort & View Mode Header
             SortHeader(
                 itemCount = songs.size,
                 sortBy = sortBy,
                 sortDirection = sortDirection,
-                onSortByChanged = { viewModel.setTabSort("songs", newSortBy = it) },
+                onSortByChanged = {
+                    if (it != SortBy.CUSTOM) isEditingOrder = false
+                    viewModel.setTabSort("songs", newSortBy = it)
+                },
                 onToggleDirection = {
                     viewModel.setTabSort(
                         "songs",
@@ -249,7 +256,9 @@ fun SongsTab(
                 },
                 layoutMode = layoutMode,
                 onLayoutModeChanged = { viewModel.setLayoutMode("songs", it) },
-                accentColor = dynamicAccent
+                accentColor = dynamicAccent,
+                isEditingOrder = isEditingOrder,
+                onToggleEditOrder = { isEditingOrder = !isEditingOrder }
             )
 
             // Songs List or Grid
@@ -265,6 +274,30 @@ fun SongsTab(
                         color = TextMuted,
                         fontSize = 15.sp,
                         textAlign = TextAlign.Center
+                    )
+                }
+            } else if (isEditingOrder && sortBy == SortBy.CUSTOM) {
+                ReorderableCustomOrderList(
+                    items = songs,
+                    keySelector = { it.id.toString() },
+                    accentColor = dynamicAccent,
+                    onOrderChanged = { newList ->
+                        viewModel.saveCustomOrder("songs", newList.map { it.id.toString() })
+                    }
+                ) { song, _ ->
+                    SongItemCard(
+                        song = song,
+                        isPlaying = isPlaying,
+                        isCurrent = (currentSong?.id == song.id),
+                        onClick = {},
+                        onPlayNext = {},
+                        onAddToQueue = {},
+                        onAddToPlaylist = {},
+                        onEditTags = {},
+                        onToggleFavorite = {},
+                        onDelete = {},
+                        accentColor = dynamicAccent,
+                        isCompact = (layoutMode == ViewLayoutMode.LIST_COMPACT)
                     )
                 }
             } else {

@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.Song
 import com.example.ui.components.SongGridItem
 import com.example.ui.components.SongItemCard
+import com.example.ui.components.ReorderableCustomOrderList
 import com.example.ui.components.SortHeader
 import com.example.ui.dialogs.AddToPlaylistDialog
 import com.example.ui.theme.AccentPink
@@ -95,21 +96,28 @@ fun ArtistsTab(
         viewModel.selectedArtist.value = null
     }
 
+    val customOrders by viewModel.customOrders.collectAsState()
+    var isEditingArtistsOrder by remember { mutableStateOf(false) }
+
     // Group songs by artist
-    val artists = remember(songs, sortBy, sortDirection) {
+    val artists = remember(songs, sortBy, sortDirection, customOrders) {
         val grouped = songs.groupBy { it.artist.ifBlank { "Unknown Artist" } }
         val artistList = grouped.map { (artistName, trackList) ->
             ArtistItem(name = artistName, tracks = trackList)
         }
-        val sorted = when (sortBy) {
-            com.example.ui.viewmodel.SortBy.TITLE -> artistList.sortedBy { it.name.lowercase() }
-            com.example.ui.viewmodel.SortBy.DATE_MODIFIED -> artistList.sortedBy { it.tracks.maxOfOrNull { s -> s.dateModified } ?: 0L }
-            com.example.ui.viewmodel.SortBy.DATE_ADDED -> artistList.sortedBy { it.tracks.maxOfOrNull { s -> s.dateAdded } ?: 0L }
-            com.example.ui.viewmodel.SortBy.DURATION -> artistList.sortedBy { it.tracks.sumOf { s -> s.duration } }
-            com.example.ui.viewmodel.SortBy.PLAY_COUNT -> artistList.sortedBy { it.tracks.sumOf { s -> s.playCount } }
-            com.example.ui.viewmodel.SortBy.CUSTOM -> artistList
+        if (sortBy == com.example.ui.viewmodel.SortBy.CUSTOM) {
+            viewModel.applyCustomOrder("artists", artistList) { it.name }
+        } else {
+            val sorted = when (sortBy) {
+                com.example.ui.viewmodel.SortBy.TITLE -> artistList.sortedBy { it.name.lowercase() }
+                com.example.ui.viewmodel.SortBy.DATE_MODIFIED -> artistList.sortedBy { it.tracks.maxOfOrNull { s -> s.dateModified } ?: 0L }
+                com.example.ui.viewmodel.SortBy.DATE_ADDED -> artistList.sortedBy { it.tracks.maxOfOrNull { s -> s.dateAdded } ?: 0L }
+                com.example.ui.viewmodel.SortBy.DURATION -> artistList.sortedBy { it.tracks.sumOf { s -> s.duration } }
+                com.example.ui.viewmodel.SortBy.PLAY_COUNT -> artistList.sortedBy { it.tracks.sumOf { s -> s.playCount } }
+                com.example.ui.viewmodel.SortBy.CUSTOM -> artistList
+            }
+            if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
         }
-        if (sortDirection == SortDirection.DESCENDING) sorted.reversed() else sorted
     }
 
     val detailListState = rememberLazyListState()
@@ -125,17 +133,23 @@ fun ArtistsTab(
             .testTag("artists_tab")
     ) {
         if (selectedArtist != null) {
+            val artistKey = "artist:${selectedArtist}"
+            var isEditingArtistTracksOrder by remember(selectedArtist) { mutableStateOf(false) }
             val rawArtistTracks = remember(songs, selectedArtist) { songs.filter { it.artist == selectedArtist } }
-            val artistTracks = remember(rawArtistTracks, sortBy, sortDirection) {
-                val s = when (sortBy) {
-                    com.example.ui.viewmodel.SortBy.TITLE -> rawArtistTracks.sortedBy { it.title.lowercase() }
-                    com.example.ui.viewmodel.SortBy.DATE_MODIFIED -> rawArtistTracks.sortedBy { it.dateModified }
-                    com.example.ui.viewmodel.SortBy.DATE_ADDED -> rawArtistTracks.sortedBy { it.dateAdded }
-                    com.example.ui.viewmodel.SortBy.DURATION -> rawArtistTracks.sortedBy { it.duration }
-                    com.example.ui.viewmodel.SortBy.PLAY_COUNT -> rawArtistTracks.sortedBy { it.playCount }
-                    com.example.ui.viewmodel.SortBy.CUSTOM -> rawArtistTracks
+            val artistTracks = remember(rawArtistTracks, sortBy, sortDirection, customOrders) {
+                if (sortBy == com.example.ui.viewmodel.SortBy.CUSTOM) {
+                    viewModel.applyCustomOrder(artistKey, rawArtistTracks) { it.id.toString() }
+                } else {
+                    val s = when (sortBy) {
+                        com.example.ui.viewmodel.SortBy.TITLE -> rawArtistTracks.sortedBy { it.title.lowercase() }
+                        com.example.ui.viewmodel.SortBy.DATE_MODIFIED -> rawArtistTracks.sortedBy { it.dateModified }
+                        com.example.ui.viewmodel.SortBy.DATE_ADDED -> rawArtistTracks.sortedBy { it.dateAdded }
+                        com.example.ui.viewmodel.SortBy.DURATION -> rawArtistTracks.sortedBy { it.duration }
+                        com.example.ui.viewmodel.SortBy.PLAY_COUNT -> rawArtistTracks.sortedBy { it.playCount }
+                        com.example.ui.viewmodel.SortBy.CUSTOM -> rawArtistTracks
+                    }
+                    if (sortDirection == SortDirection.DESCENDING) s.reversed() else s
                 }
-                if (sortDirection == SortDirection.DESCENDING) s.reversed() else s
             }
 
             Column(modifier = Modifier.fillMaxSize()) {
@@ -162,7 +176,10 @@ fun ArtistsTab(
                     itemCount = artistTracks.size,
                     sortBy = sortBy,
                     sortDirection = sortDirection,
-                    onSortByChanged = { viewModel.setTabSort("artists", newSortBy = it) },
+                    onSortByChanged = {
+                        if (it != com.example.ui.viewmodel.SortBy.CUSTOM) isEditingArtistTracksOrder = false
+                        viewModel.setTabSort("artists", newSortBy = it)
+                    },
                     onToggleDirection = {
                         viewModel.setTabSort(
                             "artists",
@@ -172,10 +189,37 @@ fun ArtistsTab(
                     },
                     layoutMode = layoutMode,
                     onLayoutModeChanged = { viewModel.setLayoutMode("artists", it) },
-                    accentColor = dynamicAccent
+                    accentColor = dynamicAccent,
+                    isEditingOrder = isEditingArtistTracksOrder,
+                    onToggleEditOrder = { isEditingArtistTracksOrder = !isEditingArtistTracksOrder }
                 )
 
                 Box(modifier = Modifier.fillMaxSize()) {
+                    if (isEditingArtistTracksOrder && sortBy == com.example.ui.viewmodel.SortBy.CUSTOM) {
+                        ReorderableCustomOrderList(
+                            items = artistTracks,
+                            keySelector = { it.id.toString() },
+                            accentColor = dynamicAccent,
+                            onOrderChanged = { newList ->
+                                viewModel.saveCustomOrder(artistKey, newList.map { it.id.toString() })
+                            }
+                        ) { song, _ ->
+                            SongItemCard(
+                                song = song,
+                                isPlaying = isPlaying,
+                                isCurrent = (currentSong?.id == song.id),
+                                onClick = {},
+                                onPlayNext = {},
+                                onAddToQueue = {},
+                                onAddToPlaylist = {},
+                                onEditTags = {},
+                                onToggleFavorite = {},
+                                onDelete = {},
+                                accentColor = dynamicAccent,
+                                isCompact = (layoutMode == ViewLayoutMode.LIST_COMPACT)
+                            )
+                        }
+                    } else {
                     when (layoutMode) {
                         ViewLayoutMode.LIST_NORMAL -> {
                             LazyColumn(
@@ -289,6 +333,7 @@ fun ArtistsTab(
                             accentColor = dynamicAccent
                         )
                     }
+                    }
 
                     // Multi-Select Floating Action Bar
                     MultiSelectActionBar(
@@ -322,7 +367,10 @@ fun ArtistsTab(
                     itemCount = artists.size,
                     sortBy = sortBy,
                     sortDirection = sortDirection,
-                    onSortByChanged = { viewModel.setTabSort("artists", newSortBy = it) },
+                    onSortByChanged = {
+                        if (it != com.example.ui.viewmodel.SortBy.CUSTOM) isEditingArtistsOrder = false
+                        viewModel.setTabSort("artists", newSortBy = it)
+                    },
                     onToggleDirection = {
                         viewModel.setTabSort(
                             "artists",
@@ -332,12 +380,60 @@ fun ArtistsTab(
                     },
                     layoutMode = layoutMode,
                     onLayoutModeChanged = { viewModel.setLayoutMode("artists", it) },
-                    accentColor = dynamicAccent
+                    accentColor = dynamicAccent,
+                    isEditingOrder = isEditingArtistsOrder,
+                    onToggleEditOrder = { isEditingArtistsOrder = !isEditingArtistsOrder }
                 )
 
                 if (artists.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("No artists found", color = TextMuted, fontSize = 15.sp)
+                    }
+                } else if (isEditingArtistsOrder && sortBy == com.example.ui.viewmodel.SortBy.CUSTOM) {
+                    ReorderableCustomOrderList(
+                        items = artists,
+                        keySelector = { it.name },
+                        accentColor = dynamicAccent,
+                        onOrderChanged = { newList ->
+                            viewModel.saveCustomOrder("artists", newList.map { it.name })
+                        }
+                    ) { item, _ ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .glassmorphic(shape = RoundedCornerShape(14.dp), backgroundColor = DarkCardGlass)
+                                .padding(14.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(CircleShape)
+                                        .background(DarkSurfaceElevated),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Default.Person, contentDescription = null, tint = dynamicAccent)
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = item.name,
+                                        color = TextWhite,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${item.tracks.size} tracks",
+                                        color = TextSecondary,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
                     }
                 } else {
                     Box(modifier = Modifier.fillMaxSize()) {
